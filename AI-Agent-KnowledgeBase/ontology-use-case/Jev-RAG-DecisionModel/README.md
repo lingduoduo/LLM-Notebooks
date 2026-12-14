@@ -651,3 +651,37 @@ How to read these numbers:
   taxonomy size, not a general ranking of the modes.
 - **Calibrations go stale.** Refit when the judge version, question wording or
   tree descriptions change.
+
+## Concurrent evaluation
+
+Rooms are independent, so `eval` now evaluates them concurrently. `--workers N`
+sets the number (default 4; `--workers 1` runs sequentially). Each room uses
+its own `fork()` of the judge, which shares the cached transport and settings
+but keeps its own usage counters, so per-room costs stay exact. Afterwards each
+fork is folded back with `absorb()`, so run totals, `models_seen` and the
+FakeJudge call log match a sequential run. Rows keep benchmark order. A room
+that fails still has its requests counted, and its error stops the run as before.
+
+Live measurement, `navigate` mode, 28 rooms, an empty cache each time so every
+request went to the API (98 requests, about $0.003 per run):
+
+| workers | wall-clock |
+|---|---|
+| 1 | 10.6–11.4 s |
+| 4 | 3.5 s (about 3.3× faster) |
+
+Request counts, total cost and the sum of per-room costs were identical in both.
+Concurrency multiplies with the judge's own per-request workers (8) and, in
+`separate` mode, its per-unit workers (8). Lower `--workers` if the provider
+returns 429s; retries already back off.
+
+**Jev responses vary across fresh calls.** Two sequential runs, each with an
+empty cache, gave micro-F1 0.657 and 0.648, and identical predictions in 25 of
+28 rooms. Individual P(Yes) values moved by about 0.01–0.04. For example,
+`audience_engagement` scored 0.52 in one run and fell below 0.5 in the other.
+So concurrency does not change results, but any single uncached run carries
+this noise. Cached reruns are deterministic, because the first response is
+reused. Read single-run differences of about 0.01 micro-F1 as noise. The
+grounded-description gain (0.452 → 0.648) is far outside that range. The
+calibration numbers reproduced exactly only because the live check was served
+from the same cached scores.

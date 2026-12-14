@@ -1,6 +1,8 @@
 """Run the 28 labeled test rooms through DecisionRAG and compare with baselines."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 import json
 from dataclasses import asdict
 from pathlib import Path
@@ -49,15 +51,34 @@ def _test_cases(benchmark: dict) -> list[dict]:
     return [c for c in benchmark["cases"] if c["split"] == "test"]
 
 
-def _run_rooms(judge, name: str, row_for) -> dict:
-    """Shared per-room loop: row_for(case, cost) -> prediction row; returns the run dict."""
+def _run_rooms(judge, name: str, row_for, workers: int = 1) -> dict:
+    """Shared per-room loop: row_for(case, judge, cost) -> prediction row; returns the run dict.
+
+    Rooms are independent. With workers > 1 and a judge that can `fork`, rooms run
+    concurrently, each on its own fork so its cost is exact; rows keep case order and
+    the forks' usage is folded back into `judge`."""
+    if workers < 1:
+        raise ValueError("workers must be positive")
     taxonomy, _ = load_tree()
     benchmark = load_benchmark()
     cases = _test_cases(benchmark)
-    rows = []
-    for case in cases:
-        before = getattr(judge, "cost_usd", 0.0)  # FakeJudge has no usage counters
-        rows.append(row_for(case, lambda b=before: getattr(judge, "cost_usd", 0.0) - b))
+    forkable = hasattr(judge, "fork") and hasattr(judge, "absorb")
+
+    def one(case):
+        if not forkable:  # sequential only: cost is the shared judge's delta
+            before = getattr(judge, "cost_usd", 0.0)
+            return row_for(case, judge, lambda: getattr(judge, "cost_usd", 0.0) - before)
+        room = judge.fork()
+        try:
+            return row_for(case, room, lambda: getattr(room, "cost_usd", 0.0))
+        finally:
+            judge.absorb(room)  # failed rooms' requests still count
+
+    if workers == 1 or not forkable:
+        rows = [one(case) for case in cases]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            rows = list(pool.map(one, cases))  # map preserves case order
     return {
         "name": name,
         "report": evaluate(benchmark, taxonomy, predictions=rows),
@@ -72,26 +93,27 @@ def _run_rooms(judge, name: str, row_for) -> dict:
     }
 
 
-def run_decisionrag(judge, config, mode: str = "navigate", name: str | None = None) -> dict:
+def run_decisionrag(judge, config, mode: str = "navigate", name: str | None = None,
+                    workers: int = 1) -> dict:
     taxonomy, root = load_tree()
 
-    def row_for(case, cost):
+    def row_for(case, judge, cost):
         res = tag_room(root, judge, config, case["subject"], case["tags"],
                        self_declared=case.get("self_declared_concepts", ()), mode=mode)
         return prediction_row(case, res, taxonomy["version"], cost())
 
-    return _run_rooms(judge, name or f"decisionrag-{mode}", row_for)
+    return _run_rooms(judge, name or f"decisionrag-{mode}", row_for, workers)
 
 
 def run_keyword_tree(judge, config, mode: str = "navigate", name: str | None = None,
-                     tree_path=KEYWORD_TREE_PATH) -> dict:
+                     tree_path=KEYWORD_TREE_PATH, workers: int = 1) -> dict:
     taxonomy, _ = load_tree()
     _, kroot = load_keyword_tree(tree_path)
     leaves = [n for n in walk(kroot) if n.is_leaf]
     concept_of = {n.id: n.payload.get("concept_id", "") for n in leaves}
     keyword_of = {n.id: n.payload.get("keyword", n.id) for n in leaves}  # ids are opaque kwNNN
 
-    def row_for(case, cost):
+    def row_for(case, judge, cost):
         res = tag_room(kroot, judge, config, case["subject"], case["tags"],
                        self_declared=case.get("self_declared_concepts", ()), mode=mode)
         concepts, unscorable = to_concepts(res, kroot)
@@ -108,7 +130,7 @@ def run_keyword_tree(judge, config, mode: str = "navigate", name: str | None = N
         row["unscorable"] = unscorable
         return row
 
-    run = _run_rooms(judge, name or f"decisionrag-keyword-tree-{mode}", row_for)
+    run = _run_rooms(judge, name or f"decisionrag-keyword-tree-{mode}", row_for, workers)
     run["unscorable_hits"] = sum(r["unscorable"] for r in run["rows"])
     run["rooms_with_unscorable"] = sum(1 for r in run["rows"] if r["unscorable"])
     run["tree"] = "keywords"

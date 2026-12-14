@@ -289,6 +289,22 @@ class JevJudge:
         self.models_seen: set[str] = set()
         self._lock = threading.Lock()
 
+    def fork(self) -> JevJudge:
+        """A judge with the same transport and settings and fresh usage counters.
+
+        Give each concurrent unit of work its own fork, then `absorb` it, so per-unit
+        costs stay exact while totals match a sequential run."""
+        return JevJudge(self.transport, model=self.model, max_per_request=self.max_per_request,
+                        max_workers=self.max_workers, provider=self.provider,
+                        rescore_top=self.rescore_top, max_request_bytes=self.max_request_bytes)
+
+    def absorb(self, other: JevJudge) -> None:
+        with self._lock:
+            self.requests += other.requests
+            self.cost_usd += other.cost_usd
+            self.cost_estimated |= other.cost_estimated
+            self.models_seen |= other.models_seen
+
     def binary(self, query: str, candidates: Sequence[Node], question: str) -> dict[str, float]:
         candidates = list(candidates)
         build = lambda chunk: build_binary_request(query, chunk, question)
