@@ -171,3 +171,18 @@ A missing gold concept is not automatically a pruning failure: scoring and
 thresholds can also omit it. Baselines without per-case rows show aggregate
 metrics only. The blue candidate flow and green returned-evidence emphasis borrow
 Figure 1's information-flow idea without claiming equal model capabilities.
+
+The comparison table at the top shows recall bars and returned/missing gold-label
+counts for every mode, with links to the detailed traces. On narrow screens,
+scroll the table horizontally; case details continue to fit the viewport.
+
+To run the optional browser acceptance checks using an existing Chrome install:
+
+```
+uv run --with playwright python check_visual_report.py out/report.html --browser '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+```
+
+This checks offline rendering at 1440px and 390px, page overflow, run navigation,
+and keyboard expansion/collapse. Screenshots are saved next to the report under
+`browser-check/`. Playwright is needed only for this optional check; report
+creation and viewing remain dependency-free.

@@ -42,3 +42,22 @@ class VisualReportTest(unittest.TestCase):
         html = render_report([self.run_fixture()], [{"id": "one", "expected_concepts": []}])
         self.assertIn("Missing gold: None", html)
         self.assertIn("Extra predictions: a, extra", html)
+
+    def test_overview_uses_unique_links_even_for_duplicate_run_names(self):
+        run = self.run_fixture()
+        run["report"]["concepts"].update(tp=2, fn=2)
+        html = render_report([run, run], [])
+        for expected in ('href="#run-0"', 'href="#run-1"', 'id="run-0"',
+                         'id="run-1"', '2 returned / 2 missing',
+                         'aria-label="Gold concept recall for navigation"',
+                         'value="0.5"', ' (fake judge)', 'Back to comparison'):
+            self.assertIn(expected, html)
+        self.assertEqual(html.count('<meter '), 2)
+
+    def test_overview_does_not_turn_unknown_recall_into_zero(self):
+        run = self.run_fixture()
+        del run["report"]["concepts"]["micro_recall"]
+        html = render_report([run], [])
+        self.assertNotIn('<meter ', html)
+        self.assertIn('Unavailable', html)
+        self.assertIn('Counts unavailable', html)
