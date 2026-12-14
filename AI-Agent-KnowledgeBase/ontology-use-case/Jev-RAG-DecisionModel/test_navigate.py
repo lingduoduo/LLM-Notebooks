@@ -237,5 +237,68 @@ class NavigateTest(unittest.TestCase):
         self.assertTrue(all(i[0] in "nm" for i in ids(r)))
 
 
+class RecoveryTest(unittest.TestCase):
+    """Opt-in re-opening of pruned branches when the kept ones yield weak evidence."""
+
+    def root(self):
+        # Gladiator looks lexically closer to the query than Memento, the real answer.
+        return Node("root", "corpus", (
+            Node("gladiator", "Gladiator (2000 film)", (leaf("g1"), leaf("g2"))),
+            Node("memento", "Memento (film)", (leaf("m1"), leaf("m2"))),
+            Node("cats", "Cats", (leaf("c1"),)),
+        ))
+
+    SCORES = {"gladiator": .8, "memento": .6, "cats": .1, "g1": .2, "g2": .1, "m1": .95}
+
+    def config(self, **kw):
+        return navigate_mod.retrieval_config(k=1, m=0, **kw)
+
+    def test_disabled_by_default_and_pruned_branch_never_judged(self):
+        j = FakeJudge(self.SCORES)
+        r = navigate(self.root(), "q", j, self.config())
+        self.assertEqual(ids(r)[0], "g1")
+        self.assertFalse({"m1", "m2"} & {i for _, c in j.calls for i in c})
+
+    def test_weak_result_reopens_best_pruned_branch_once(self):
+        j = FakeJudge(self.SCORES)
+        r = navigate(self.root(), "q", j, self.config(recover=1, recover_below=.5))
+        self.assertEqual(ids(r)[0], "m1")
+        stage = next(st for st in r.trace if st["judgment"] == "recovery")
+        self.assertEqual(stage["reopened"], ["memento"])
+        self.assertEqual(stage["best_returnable"], .2)
+        judged = [i for _, c in j.calls for i in c]
+        self.assertNotIn("c1", judged)  # only the requested number of branches re-open
+        self.assertEqual(judged.count("m1"), 1)
+        recovered = [st for st in r.trace if st.get("recovery")]
+        self.assertEqual([st["level"] for st in recovered], [1])
+
+    def test_strong_result_skips_recovery(self):
+        j = FakeJudge({**self.SCORES, "g1": .9})
+        r = navigate(self.root(), "q", j, self.config(recover=2, recover_below=.5))
+        self.assertFalse(any(st["judgment"] == "recovery" for st in r.trace))
+        self.assertEqual(len(j.calls), 2)
+
+    def test_reopened_branches_from_one_level_share_a_request(self):
+        j = FakeJudge({**self.SCORES, "m1": .3, "c1": .4})
+        r = navigate(self.root(), "q", j, self.config(recover=2, recover_below=.5))
+        recovered = [st for st in r.trace if st.get("recovery")]
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual(set(recovered[0]["judged"]), {"m1", "m2", "c1"})
+        self.assertEqual(ids(r)[0], "c1")
+
+    def test_deep_reopened_branch_keeps_level_budget(self):
+        root = Node("root", "r", (
+            Node("A", "A", (Node("A1", "A1", (leaf("x"),)), Node("A2", "A2", (leaf("y"),)))),
+        ))
+        j = FakeJudge({"A": .9, "A1": .9, "A2": .8, "x": .1, "y": .9})
+        r = navigate(root, "q", j, navigate_mod.retrieval_config(k=1, m=0, recover=1))
+        self.assertEqual(ids(r)[0], "y")
+        self.assertEqual([st["level"] for st in r.trace if st.get("recovery")], [2])
+
+    def test_negative_budget_rejected(self):
+        with self.assertRaises(ValueError):
+            NavigationConfig(recover=-1)
+
+
 if __name__ == "__main__":
     unittest.main()

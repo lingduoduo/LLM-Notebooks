@@ -85,8 +85,14 @@ def print_trace(trace: list[dict]) -> None:
         if "choice" in st:
             print(f"stage {i}: choice over {st['choice']}")
             print("  P(mul): " + ", ".join(f"{k}={v:.3f}" for k, v in st["p"].items()))
+        elif "reopened" in st:
+            best = st["best_returnable"]
+            print(f"stage {i}: recovery (best result {fmt(best)} < {st['threshold']}), "
+                  f"re-opened pruned {st['reopened']}")
+            continue
         else:
-            print(f"stage {i}: judged {len(st['judged'])} candidates")
+            tag = " (recovery)" if st.get("recovery") else ""
+            print(f"stage {i}: judged {len(st['judged'])} candidates{tag}")
             print("  P(yes): " + ", ".join(f"{k}={v:.3f}" for k, v in st["p"].items()))
             print(f"  kept:   {st['kept']}")
             print(f"  pruned: {st['pruned']}")
@@ -164,6 +170,7 @@ def cmd_demo(args, factory) -> int:
     config = retrieval_config(k=2, r=args.top_r if args.top_r is not None else 5,
                               m=args.choice_top if args.choice_top is not None else 5,
                               level_k=tuple(args.level_k), binary_question=DEMO_QUESTION,
+                              recover=args.recover, recover_below=args.recover_below,
                               choice_question="Which candidate contains the information needed "
                                               "to answer the user's question?")
     print(f"Query: {DEMO_QUERY}\n")
@@ -247,11 +254,8 @@ def _leaf_count(node: dict) -> int:
     return 1 if "keyword" in node else sum(_leaf_count(c) for c in node["children"])
 
 
-def cmd_build_tree(args, factory=None) -> int:
-    import csv
-    import datetime
-    import hashlib
-    import io
+def _tree_backends(args) -> dict:
+    """Embedder, clusterer and describer for build-tree/update-tree, plus their metadata."""
     import tree_builder as tb
     describer = None
     if args.fake:
@@ -269,27 +273,56 @@ def cmd_build_tree(args, factory=None) -> int:
         else:
             print("OPENAI_API_KEY not set: using keyword-list descriptions for every node")
             describe, llm_model, status = _no_describer, "none", "no_key"
-    out = Path(args.out) if args.out else (FAKE_TREE_PATH if args.fake else KEYWORD_TREE_PATH)
-    raw = Path(KEYWORDS_CSV).read_bytes()  # hash the raw bytes; parse with csv's own newlines
-    rows = tb.load_keyword_rows(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline="")))
     cache = (tb.TreeBuildCache(args.build_cache, embed_model=embed_model,
                                describe_model="fake" if args.fake else llm_model,
                                describe_prompt=tb.DESCRIBE_PROMPT) if args.build_cache else None)
-    tree = tb.build_keyword_tree(rows, embed, kmeans, describe, clusters=args.clusters,
-                                 leaf_size=args.leaf_size,
-                                 csv_sha256=hashlib.sha256(raw).hexdigest(), cache=cache)
-    meta = tree["meta"]
+    return {"embed": embed, "kmeans": kmeans, "describe": describe, "describer": describer,
+            "embed_model": embed_model, "llm_model": llm_model, "status": status,
+            "kmeans_backend": kmeans_backend, "n_init": n_init, "cache": cache}
+
+
+def _keyword_rows():
+    """(rows, sha256 of the raw keywords.csv bytes)."""
+    import csv
+    import hashlib
+    import io
+    import tree_builder as tb
+    raw = Path(KEYWORDS_CSV).read_bytes()  # hash the raw bytes; parse with csv's own newlines
+    rows = tb.load_keyword_rows(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline="")))
+    return rows, hashlib.sha256(raw).hexdigest()
+
+
+def _finish_tree_meta(meta: dict, b: dict) -> None:
+    import datetime
+    import tree_builder as tb
     c = meta["counts"]
     llm_described = c["clusters"] + c["subclusters"] - c["fallback_descriptions"]
+    status, llm_model, describer = b["status"], b["llm_model"], b["describer"]
     if describer is not None:
         if describer.disabled:
             status = "rejected" if describer.disabled_code in (401, 403) else "unavailable"
         if llm_described == 0:
             llm_model = "none"  # no description came from the LLM
-    meta.update(embed_model=embed_model, llm_model=llm_model, describer_status=status,
-                kmeans_backend=kmeans_backend, kmeans_n_init=n_init,
-                describe_prompt=tb.DESCRIBE_PROMPT,
-                built_at=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"))
+    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    meta.update(embed_model=b["embed_model"], llm_model=llm_model, describer_status=status,
+                kmeans_backend=b["kmeans_backend"], kmeans_n_init=b["n_init"],
+                describe_prompt=tb.DESCRIBE_PROMPT)
+    meta["updated_at" if "maintenance" in meta else "built_at"] = stamp
+    b["status"], b["llm_described"] = status, llm_described
+
+
+def cmd_build_tree(args, factory=None) -> int:
+    import tree_builder as tb
+    b = _tree_backends(args)
+    out = Path(args.out) if args.out else (FAKE_TREE_PATH if args.fake else KEYWORD_TREE_PATH)
+    rows, digest = _keyword_rows()
+    cache, describer = b["cache"], b["describer"]
+    tree = tb.build_keyword_tree(rows, b["embed"], b["kmeans"], b["describe"], clusters=args.clusters,
+                                 leaf_size=args.leaf_size, csv_sha256=digest, cache=cache)
+    meta = tree["meta"]
+    _finish_tree_meta(meta, b)
+    status, llm_described = b["status"], b["llm_described"]
+    c = meta["counts"]
     tb.write_tree(tree, out)
     print(f"{c['keywords']} keywords -> {c['clusters']} clusters, {c['subclusters']} sub-clusters")
     print("level-1 sizes: " + ", ".join(str(_leaf_count(n)) for n in tree["tree"]["children"]))
@@ -309,6 +342,43 @@ def cmd_build_tree(args, factory=None) -> int:
     elif describer is not None:
         print(f"OpenAI tokens: {describer.prompt_tokens} prompt, "
               f"{describer.completion_tokens} completion")
+    print(f"wrote {out}")
+    return 0
+
+
+def cmd_update_tree(args, factory=None) -> int:
+    import tree_builder as tb
+    from tree_maintenance import update_keyword_tree
+    path = Path(args.tree) if args.tree else (FAKE_TREE_PATH if args.fake else KEYWORD_TREE_PATH)
+    if not path.exists():
+        print(TREE_MISSING.format(path=path), file=sys.stderr)
+        return 2
+    old = tb.read_tree(path)
+    old_meta = old.get("meta", {})
+    b = _tree_backends(args)
+    if old_meta.get("embed_model") not in (None, b["embed_model"]):
+        raise ValueError(f"tree was embedded with {old_meta['embed_model']!r}, not "
+                         f"{b['embed_model']!r}; run build-tree instead")
+    rows, digest = _keyword_rows()
+    tree = update_keyword_tree(old, rows, b["embed"], b["kmeans"], b["describe"], cache=b["cache"],
+                               csv_sha256=digest, novelty_quantile=args.novelty_quantile,
+                               rebuild_churn=args.rebuild_churn)
+    _finish_tree_meta(tree["meta"], b)
+    out = Path(args.out) if args.out else path
+    tb.write_tree(tree, out)
+    m = tree["meta"]["maintenance"]
+    u = m["last_update"]
+    print(f"+{u['added']} added, -{u['removed']} removed, {u['concept_changes']} concept changes")
+    print(f"routed {u['routed']} into existing clusters ({u['forced_outliers']} forced outliers), "
+          f"{u['new_clusters']} new clusters, {u['resplit_clusters']} re-split, "
+          f"{u['removed_clusters']} removed")
+    print(f"re-described {u['redescribed']} changed clusters, retried "
+          f"{u['retried_fallbacks']} fallback descriptions; churn since full build "
+          f"{m['churn_since_build']:.1%}")
+    if b["cache"]:
+        print("build cache: " + json.dumps(tree["meta"]["build_cache"], sort_keys=True))
+    for reason in m["rebuild_reasons"]:
+        print(f"full rebuild recommended: {reason}; run: python main.py build-tree")
     print(f"wrote {out}")
     return 0
 
@@ -337,6 +407,8 @@ def positive_int(value: str) -> int:
 
 def navigation_kwargs(args) -> dict:
     options = {"level_k": tuple(args.level_k)}
+    if args.recover:
+        options.update(recover=args.recover, recover_below=args.recover_below)
     if args.choice_top is not None:
         options["m"] = args.choice_top
     if args.top_r is not None:
@@ -362,6 +434,11 @@ def build_parser() -> argparse.ArgumentParser:
                             help="global inferred-result limit before choice reranking (0 selects none)")
             sp.add_argument("--choice-top", type=int, choices=range(256), metavar="N",
                             help="final choice shortlist size; 0 or 1 skips reranking")
+            sp.add_argument("--recover", type=nonnegative_int, default=0, metavar="N",
+                            help="if the best result scores below --recover-below, re-open the N "
+                                 "best pruned branches once (0 disables)")
+            sp.add_argument("--recover-below", type=float, default=0.5, metavar="P",
+                            help="score under which pruning recovery triggers")
 
     t = sub.add_parser("tag", help="tag one room")
     t.add_argument("subject")
@@ -392,6 +469,18 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--build-cache", type=Path, help="reuse content-addressed embedding/description artifacts")
     common(b, retrieval=False)
     b.set_defaults(func=cmd_build_tree)
+    u = sub.add_parser("update-tree", help="apply keywords.csv changes to an existing keyword tree")
+    u.add_argument("--tree", type=Path, default=None, help="tree to update (default: the built tree)")
+    u.add_argument("--out", type=Path, default=None, help="write here instead of in place")
+    u.add_argument("--llm-model", default=DEFAULT_LLM_MODEL)
+    u.add_argument("--build-cache", type=Path, help="reuse content-addressed embedding/description artifacts")
+    u.add_argument("--novelty-quantile", type=float, default=0.99,
+                   help="new keywords farther from every centroid than this quantile of existing "
+                        "member distances are novel")
+    u.add_argument("--rebuild-churn", type=float, default=0.3,
+                   help="recommend a full rebuild once (added+removed)/base reaches this")
+    common(u, retrieval=False)
+    u.set_defaults(func=cmd_update_tree)
     a = sub.add_parser("audit-tree", help="inspect a keyword tree without model calls")
     a.add_argument("path", type=Path)
     a.set_defaults(func=cmd_audit_tree)
@@ -404,7 +493,7 @@ def main(argv: list[str] | None = None, env_paths: list[Path] | None = None) -> 
         env_paths = [HERE.parents[2] / ".env", HERE / ".env"]  # repo root, then local
     for path in env_paths:
         load_env(path)
-    if args.command in ("build-tree", "audit-tree"):
+    if args.command in ("build-tree", "update-tree", "audit-tree"):
         try:
             return args.func(args)  # these commands do not use a Jev judge
         except (ValueError, OSError) as error:

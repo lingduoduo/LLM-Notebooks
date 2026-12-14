@@ -26,6 +26,11 @@ class NavigationConfig:
     returnable: Callable[[Node], bool] = lambda n: n.is_leaf
 
     level_k: tuple[int, ...] = ()
+    # Opt-in recovery from irreversible pruning: if the best returnable score after
+    # descent is below `recover_below`, re-open the `recover` highest-scoring pruned
+    # branches once. 0 keeps the paper's strict never-expand-pruned behaviour.
+    recover: int = 0
+    recover_below: float = 0.5
 
     def __post_init__(self):
         if self.k < 1 or any(k < 1 for k in self.level_k):
@@ -34,6 +39,8 @@ class NavigationConfig:
             raise ValueError("result budget r must be nonnegative")
         if self.m < 0:
             raise ValueError("choice shortlist size m must be nonnegative")
+        if self.recover < 0:
+            raise ValueError("recovery budget must be nonnegative")
 
 
 def retrieval_config(**overrides) -> NavigationConfig:
@@ -92,11 +99,38 @@ class _Stage:
 
 def navigate(root: Node, query: str, judge: Judge, config: NavigationConfig) -> Result:
     t0 = time.perf_counter()
-    candidates = list(root.children)
     nodes: dict[str, Node] = {}
     scores: dict[str, float] = {}
     trace: list[dict] = []
-    level = 0
+    pruned: dict[str, int] = {}  # pruned internal node id -> its level
+    _descend(list(root.children), 0, query, judge, config, nodes, scores, trace, pruned)
+    if config.recover:
+        _recover(query, judge, config, nodes, scores, trace, pruned)
+    units = [n for n in nodes.values() if config.returnable(n)]
+    ranked = _tag_and_choose(units, scores, query, judge, config, trace)
+    return Result(ranked, trace, time.perf_counter() - t0)
+
+
+def _recover(query, judge, config, nodes, scores, trace, pruned) -> None:
+    best = max((scores[n.id] for n in nodes.values() if config.returnable(n)), default=None)
+    if best is not None and best >= config.recover_below:
+        return
+    reopen = nlargest(config.recover, pruned, key=lambda i: scores[i])  # ties: pruning order
+    if not reopen:
+        return
+    trace.append({"judgment": "recovery", "best_returnable": best,
+                  "threshold": config.recover_below, "reopened": reopen,
+                  "latency_s": 0.0, "requests": 0})
+    levels = {node_id: pruned.pop(node_id) for node_id in reopen}
+    # Branches from one level are expanded together, keeping that level's budgets below.
+    for level in sorted(set(levels.values())):
+        children = [c for i in reopen if levels[i] == level for c in nodes[i].children]
+        _descend(children, level + 1, query, judge, config, nodes, scores, trace, {},
+                 recovery=True)
+
+
+def _descend(candidates, level, query, judge, config, nodes, scores, trace, pruned,
+             *, recovery: bool = False) -> None:
     while candidates:
         budget = config.level_k[level] if level < len(config.level_k) else config.k
         with _Stage(judge) as st:
@@ -111,18 +145,20 @@ def navigate(root: Node, query: str, judge: Judge, config: NavigationConfig) -> 
             if p[best.id] >= config.floor:
                 keep = [best]
         kept_ids = {c.id for c in keep}
-        trace.append(st.record({
+        dropped = [c.id for c in internal if c.id not in kept_ids]
+        pruned.update((i, level) for i in dropped)
+        entry = {
             "level": level, "budget": budget, "judgment": "parallel_binary",
             "judged": [c.id for c in candidates],
             "p": dict(p),
             "kept": [c.id for c in keep],
-            "pruned": [c.id for c in internal if c.id not in kept_ids],
-        }))
+            "pruned": dropped,
+        }
+        if recovery:
+            entry["recovery"] = True
+        trace.append(st.record(entry))
         candidates = [child for c in keep for child in c.children]
         level += 1
-    units = [n for n in nodes.values() if config.returnable(n)]
-    ranked = _tag_and_choose(units, scores, query, judge, config, trace)
-    return Result(ranked, trace, time.perf_counter() - t0)
 
 
 def score_units(units: Sequence[Node], query: str, judge: Judge, config: NavigationConfig,

@@ -154,7 +154,24 @@ def _spread(ordered: list[int], limit: int) -> list[int]:
     return [selected[0], selected[-1], *selected[1:-1]]
 
 
-def _groups(idx: list[int], vectors, kmeans, k: int, seed: int) -> list[list[int]]:
+def describe_members(idx: list[int], keywords: list[str], vectors, describe: Callable,
+                     cache: TreeBuildCache | None = None) -> dict:
+    """Summary, representative terms and source for one cluster's members."""
+    ordered = _by_centrality(idx, vectors)
+    kws = [keywords[i] for i in _spread(ordered, MAX_DESCRIBED)]
+    examples = [keywords[i] for i in _spread(ordered, 8)]
+    try:
+        desc = cache.describe(kws, [keywords[i] for i in idx], describe) if cache else describe(kws)
+        if not isinstance(desc, str) or not desc.strip():
+            raise ValueError("empty description")
+        source = "llm"
+    except Exception:
+        desc, source = fallback_description(kws), "fallback"
+    return {"description": desc, "representative_keywords": examples,
+            "description_source": source}
+
+
+def cluster_groups(idx: list[int], vectors, kmeans, k: int, seed: int) -> list[list[int]]:
     """Cluster idx into <= k groups, numbered by first member's file position."""
     k = min(k, len(idx))
     labels = kmeans([vectors[i] for i in idx], k, seed)
@@ -187,19 +204,12 @@ def build_keyword_tree(rows: list[dict], embed: Callable, kmeans: Callable,
                 "concept_id": rows[i]["concept_id"]}
 
     def cluster_node(node_id: str, idx: list[int], split: bool) -> dict:
-        ordered = _by_centrality(idx, vectors)
-        kws = [keywords[i] for i in _spread(ordered, MAX_DESCRIBED)]
-        examples = [keywords[i] for i in _spread(ordered, 8)]
-        try:
-            desc = cache.describe(kws, [keywords[i] for i in idx], describe) if cache else describe(kws)
-            source = "llm"
-            if not isinstance(desc, str) or not desc.strip():
-                raise ValueError("empty description")
-        except Exception:
-            desc, source = fallback_description(kws), "fallback"
-            counts["fallback_descriptions"] += 1
+        label = describe_members(idx, keywords, vectors, describe, cache)
+        counts["fallback_descriptions"] += label["description_source"] == "fallback"
+        desc, examples, source = (label["description"], label["representative_keywords"],
+                                  label["description_source"])
         if split and len(idx) > split_over:
-            subs = _groups(idx, vectors, kmeans, math.ceil(len(idx) / leaf_size), seed)
+            subs = cluster_groups(idx, vectors, kmeans, math.ceil(len(idx) / leaf_size), seed)
             children = [cluster_node(f"{node_id}.{j}", g, False)
                         for j, g in enumerate(subs)]
             counts["subclusters"] += len(children)
@@ -210,7 +220,7 @@ def build_keyword_tree(rows: list[dict], embed: Callable, kmeans: Callable,
 
     top = []
     if rows:
-        groups = _groups(list(range(len(rows))), vectors, kmeans, clusters, seed)
+        groups = cluster_groups(list(range(len(rows))), vectors, kmeans, clusters, seed)
         counts["clusters"] = len(groups)
         top = [cluster_node(f"c{i}", g, True) for i, g in enumerate(groups)]
     result = {
