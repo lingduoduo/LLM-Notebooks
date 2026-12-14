@@ -185,6 +185,45 @@ def cmd_demo(args, factory) -> int:
     return 0
 
 
+def print_corpus_tree(node: Node, depth: int = 0) -> None:
+    for child in node.children:
+        print("  " * depth + f"[{child.id}] {child.description[:110]}")
+        print_corpus_tree(child, depth + 1)
+
+
+def cmd_ask(args, factory) -> int:
+    from structured_corpus import build_corpus_tree, load_documents, passage_text, structure_report
+    root = build_corpus_tree(load_documents(args.docs), max_chars=args.max_passage_chars)
+    if not root.children:
+        print("no retrievable text found in --docs", file=sys.stderr)
+        return 2
+    report = structure_report(root)
+    print("corpus: " + ", ".join(f"{v} {k}" for k, v in sorted(report["kinds"].items()))
+          + "; structure from " + ", ".join(f"{k}={v}" for k, v in
+                                           sorted(report["structure_sources"].items())))
+    for warning in report["warnings"]:
+        print(f"warning: {warning['code']}: {warning['detail']}", file=sys.stderr)
+    if args.show_tree:
+        print_corpus_tree(root)
+    config = retrieval_config(k=args.k, r=args.top_r if args.top_r is not None else 5,
+                              m=args.choice_top if args.choice_top is not None else 5,
+                              level_k=tuple(args.level_k), binary_question=DEMO_QUESTION,
+                              recover=args.recover, recover_below=args.recover_below,
+                              choice_question="Which candidate contains the information needed "
+                                              "to answer the user's question?")
+    print(f"Query: {args.question}\n")
+    judge = factory()
+    res = navigate(root, args.question, judge, config)
+    print_trace(res.trace)
+    print("\nfinal passage ranking:")
+    texts = passage_text(root)
+    for i, r in enumerate(res.ranked, 1):
+        where, text = texts.get(r.id, ("", r.id))
+        print(f"{i}. {r.id}  p_bin={fmt(r.p_bin)}  p_mul={fmt(r.p_mul)}  [{where}] {text}")
+    print_usage(judge)
+    return 0
+
+
 def keyword_tree_runs(factory, **navigation_options):
     """Yield the keyword-tree runs one at a time, so callers keep finished ones on error."""
     from evaluate import run_keyword_tree
@@ -453,6 +492,16 @@ def build_parser() -> argparse.ArgumentParser:
     d = sub.add_parser("demo", help="Nolan running example on a document/passage tree")
     common(d)
     d.set_defaults(func=cmd_demo)
+
+    q = sub.add_parser("ask", help="answer-passage retrieval over your own md/html/txt/json files")
+    q.add_argument("question")
+    q.add_argument("--docs", type=Path, nargs="+", required=True,
+                   help="files or directories; folders and URL paths become tree levels")
+    q.add_argument("--k", type=positive_int, default=3, help="branches kept per level")
+    q.add_argument("--max-passage-chars", type=positive_int, default=700)
+    q.add_argument("--show-tree", action="store_true", help="print the recovered tree")
+    common(q)
+    q.set_defaults(func=cmd_ask)
 
     e = sub.add_parser("eval", help="evaluate on the labeled test rooms")
     e.add_argument("--mode", choices=["navigate", "flat", "separate", "all"], default="navigate")

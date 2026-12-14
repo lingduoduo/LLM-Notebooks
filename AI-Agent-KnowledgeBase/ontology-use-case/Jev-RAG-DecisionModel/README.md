@@ -474,3 +474,60 @@ show the first pass failed. A branch whose kept sibling yielded a plausible but
 wrong passage above the threshold stays pruned. `recover=0`, the default,
 preserves the strict never-expand-pruned behaviour, and the accuracy effect has
 not yet been measured on the labeled cases.
+
+## Trees from corpora that already have structure
+
+Many corpora don't need clustering, because their hierarchy already exists. It
+sits above the document in folders, URL paths or metadata, and inside the
+document in HTML or Markdown headings. [structured_corpus.py](structured_corpus.py)
+recovers that hierarchy as a `Node` tree (folder → document → section →
+passage), with no clustering and no model calls:
+
+```
+python3 main.py ask "Who is the main character in Christopher Nolan's film from the year 2000?" \
+    --docs examples/nolan_site --top-r 3 --choice-top 3 [--show-tree] [--fake]
+```
+
+`--docs` accepts `.md`, `.html`, `.txt` and `.json` files or directories. Put
+the question before `--docs`.
+
+- **Above the document.** A directory's relative folders, a URL path (with its
+  host), or a `path`/`segments` field in JSON become folder levels. A prefix
+  that every document shares is dropped, and single-child folder chains are
+  merged, so no level spends a judgment on a choice that isn't a choice.
+- **Inside the document.**
+  - Markdown: ATX and setext headings; fenced code is never read as headings.
+  - HTML: `h1`–`h6`; text from block elements. `nav`, `header`, `footer`,
+    `aside`, `script`, `style` and `form` are skipped.
+  - In both, a single H1 or `<title>` becomes the document title, not a section.
+  - Plain text: layout heuristics. A short line set off by blank lines and not
+    ending in sentence punctuation is a heading; numbered headings (`1.`,
+    `1.2`) nest by their depth. A heading on the first line becomes the title,
+    otherwise the file name is used.
+- **Granularity.** Paragraphs are packed into passages of at most
+  `--max-passage-chars` (default 700): short paragraphs are merged, and long
+  ones are split at sentence boundaries. Sections that are empty are dropped,
+  heading-only wrappers are folded into their only child, and a section
+  holding a single passage becomes that passage.
+- **Judgeable descriptions.** A document or section shows its heading path, its
+  first sentence and the headings it contains. For example: `Memento (film):
+  Memento is a 2000 psychological thriller …; covers: Plot, Production`. A
+  folder lists its documents. Passages are prefixed with their heading path, so
+  a passage like "He relies on notes…" still carries `Memento (film) > Plot`.
+- **Visible fragility.** Every non-passage node records `structure_source`:
+  `path`, `html`, `markdown`, `layout` or `none`. `structure_report` counts
+  these, and `ask` warns when any structure comes from plain-text layout
+  heuristics (`layout_headings`). It also warns about long documents with no
+  recovered sections (`flat_long_document`), whose passages all land on one
+  wide level.
+
+Live check on the three-file example site (Markdown, HTML and plain text in
+`films/` and `people/`): 5 requests, about $0.0001. `Memento (film) > Plot`
+ranked first (P(Yes) 0.97, choice 0.98). The lexically similar `Gladiator (2000
+film) > Plot` scored 0.06. This is a smoke test on a toy corpus, not a
+retrieval benchmark.
+
+Limits: heading recovery is heuristic. Plain-text layout is the most brittle,
+and HTML that marks headings with styled `div`s instead of `h1`–`h6` has no
+sections. PDFs and other binary formats must be converted to text first. For
+corpora with no structure at all, use the clustering path (`build-tree`).
