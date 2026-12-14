@@ -272,9 +272,12 @@ def cmd_build_tree(args, factory=None) -> int:
     out = Path(args.out) if args.out else (FAKE_TREE_PATH if args.fake else KEYWORD_TREE_PATH)
     raw = Path(KEYWORDS_CSV).read_bytes()  # hash the raw bytes; parse with csv's own newlines
     rows = tb.load_keyword_rows(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline="")))
+    cache = (tb.TreeBuildCache(args.build_cache, embed_model=embed_model,
+                               describe_model="fake" if args.fake else llm_model,
+                               describe_prompt=tb.DESCRIBE_PROMPT) if args.build_cache else None)
     tree = tb.build_keyword_tree(rows, embed, kmeans, describe, clusters=args.clusters,
                                  leaf_size=args.leaf_size,
-                                 csv_sha256=hashlib.sha256(raw).hexdigest())
+                                 csv_sha256=hashlib.sha256(raw).hexdigest(), cache=cache)
     meta = tree["meta"]
     c = meta["counts"]
     llm_described = c["clusters"] + c["subclusters"] - c["fallback_descriptions"]
@@ -291,6 +294,9 @@ def cmd_build_tree(args, factory=None) -> int:
     print(f"{c['keywords']} keywords -> {c['clusters']} clusters, {c['subclusters']} sub-clusters")
     print("level-1 sizes: " + ", ".join(str(_leaf_count(n)) for n in tree["tree"]["children"]))
     print(f"fallback descriptions: {c['fallback_descriptions']}")
+    print(f"tree quality issues: {len(meta['quality']['issues'])} (see meta.quality)")
+    if cache:
+        print("build cache: " + json.dumps(meta["build_cache"], sort_keys=True))
     if describer is not None and llm_described == 0:
         if status == "rejected":
             print("OpenAI key rejected (401/403): all descriptions are keyword-list fallbacks")
@@ -305,6 +311,14 @@ def cmd_build_tree(args, factory=None) -> int:
               f"{describer.completion_tokens} completion")
     print(f"wrote {out}")
     return 0
+
+
+def cmd_audit_tree(args, factory=None) -> int:
+    from tree_builder import read_tree
+    from tree_quality import audit_keyword_tree
+    result = audit_keyword_tree(read_tree(args.path))
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return int(any(issue["severity"] == "error" for issue in result["issues"]))
 
 
 def nonnegative_int(value: str) -> int:
@@ -371,12 +385,16 @@ def build_parser() -> argparse.ArgumentParser:
     e.set_defaults(func=cmd_eval)
 
     b = sub.add_parser("build-tree", help="build the keyword tree from keywords.csv (no Jev key)")
-    b.add_argument("--clusters", type=int, default=20)
-    b.add_argument("--leaf-size", type=int, default=5)
+    b.add_argument("--clusters", type=positive_int, default=20)
+    b.add_argument("--leaf-size", type=positive_int, default=5)
     b.add_argument("--out", type=Path, default=None)
     b.add_argument("--llm-model", default=DEFAULT_LLM_MODEL)
+    b.add_argument("--build-cache", type=Path, help="reuse content-addressed embedding/description artifacts")
     common(b, retrieval=False)
     b.set_defaults(func=cmd_build_tree)
+    a = sub.add_parser("audit-tree", help="inspect a keyword tree without model calls")
+    a.add_argument("path", type=Path)
+    a.set_defaults(func=cmd_audit_tree)
     return p
 
 
@@ -386,8 +404,12 @@ def main(argv: list[str] | None = None, env_paths: list[Path] | None = None) -> 
         env_paths = [HERE.parents[2] / ".env", HERE / ".env"]  # repo root, then local
     for path in env_paths:
         load_env(path)
-    if args.command == "build-tree":
-        return args.func(args)  # offline build: no Jev key needed
+    if args.command in ("build-tree", "audit-tree"):
+        try:
+            return args.func(args)  # these commands do not use a Jev judge
+        except (ValueError, OSError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
     factory, transport = make_judge_factory(args.fake)
     judge_options = {}
     if args.rescore_top:

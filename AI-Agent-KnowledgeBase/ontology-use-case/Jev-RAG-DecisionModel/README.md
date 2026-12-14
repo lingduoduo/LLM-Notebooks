@@ -325,3 +325,74 @@ including empty and missing prediction rows as zero-valued misses. This avoids
 hiding queries lost to pruning or thresholds. Regenerated ranking metrics can
 therefore be lower than archived reports in `RESULTS.md`; those historical
 numbers have not been recomputed.
+
+## Reuse tree-build work and inspect routing descriptions
+
+For evolving keyword corpora, enable the optional content-addressed build cache:
+
+```
+python3 main.py build-tree --build-cache .cache/tree-build
+python3 main.py audit-tree trees/keyword_tree.json
+```
+
+`--build-cache PATH` reuses embeddings by exact keyword text and embedding-model
+identifier, and summaries by describer model, prompt, ordered examples and the
+**complete cluster membership**. A changed member outside the 60-item prompt
+sample still invalidates the summary. Adding text computes only its missing
+embedding; deleted rows disappear from the newly built tree. Changes to concept
+mappings are read from current rows, never recovered from the embedding cache.
+Repeated text in one embedding batch is computed once. Cache writes are atomic;
+malformed entries are recomputed, inconsistent vector dimensions are rejected,
+and failed/empty descriptions and invalid vector batches are not stored. Fallback descriptions are retried on the next
+build rather than cached as successful model output.
+
+`meta.build_cache` and CLI output report hits/misses for each build, even when a
+Python caller reuses the cache object. Embedding counters count unique texts;
+description counters count cluster requests. Caching is opt-in, so existing
+build commands retain their refresh behavior. Models/preprocessing are part of
+the cache identity: use pinned model identifiers, a fresh cache directory, or a
+cache-version bump when changing backend behavior. Old artifacts remain on disk
+until the cache directory is cleared.
+
+Clustering still runs on the current vectors each time. This is reuse of expensive
+build artifacts, **not incremental topology maintenance**: if clustering changes
+many memberships, many summaries must be regenerated. Leaf IDs remain based on
+current CSV row order and are not durable document identities. The cache does
+not add a similarity-search step at query time. Corpora with existing document,
+section or topic structure can continue to supply that structure directly as
+`Node` trees.
+
+To improve the information presented at a routing node, new builds sample
+centroid-distance quantiles rather than taking only the nearest 60 members.
+Both the center and farthest member are included; up to eight representative
+keywords are stored separately and appended to the summary when loading the
+navigation tree. This gives the decision model concrete member evidence even
+when a summary is broad. Sampling centroid distance is a heuristic: it does not
+guarantee semantic diversity, multilingual coverage or a faithful summary, and
+it increases routing-context size. Existing tree files without representatives
+continue to load with their original descriptions. Concept IDs are never used
+to embed, summarize, select examples, or route.
+
+`meta.quality` records depth, fan-out and mechanically detected issues. The
+`audit-tree` command recomputes these diagnostics for old or edited trees without
+calling a model. It flags blank/generic/fallback descriptions, unusually wide or
+empty branches and invalid/duplicate IDs. Structural errors produce exit code 1;
+quality warnings produce exit code 0. A report with no issues is **not a semantic
+quality certification** (`semantic_quality_evaluated` is false). Use held-out
+retrieval cases and human review to assess whether labels support good routing.
+The builder also rejects missing clustering labels and non-finite, missing or
+inconsistently shaped embedding vectors instead of silently dropping content.
+
+Offline smoke check, without any API key:
+
+```
+python3 main.py build-tree --fake --build-cache .cache/tree-build-fake --out out/tree.fake.json
+python3 main.py build-tree --fake --build-cache .cache/tree-build-fake --out out/tree.fake.json
+python3 main.py audit-tree out/tree.fake.json
+```
+
+On the current 415-keyword fixture, an unchanged second fake build reused all
+415 embeddings and 115 cluster descriptions, with zero embedding/description
+misses. These are reuse counts, not a measured live cost, latency or accuracy gain.
+Fake and real backends have separate model namespaces even when sharing a cache
+directory. The committed production tree is not replaced by this smoke check.
