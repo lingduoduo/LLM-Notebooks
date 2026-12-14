@@ -472,5 +472,16 @@ Cost is zero when the first pass is confident and at most a few extra binary
 requests otherwise. It recovers only when the decision model's own leaf scores
 show the first pass failed. A branch whose kept sibling yielded a plausible but
 wrong passage above the threshold stays pruned. `recover=0`, the default,
-preserves the strict never-expand-pruned behaviour, and the accuracy effect has
-not yet been measured on the labeled cases.
+preserves the strict never-expand-pruned behaviour.
+
+Live check on the 28 labeled taxonomy rooms (`eval --mode navigate`, Jev, with
+and without `--recover 2`): micro-F1 was 0.452 in both runs, with identical
+predictions. Recovery added 11 requests (102 -> 113, about $0.0002 estimated).
+It triggered in 6 rooms. All 6 were true negatives (negated or benign phrases such
+as "No private show tonight." or "Leather bookbinding workshop."), and the
+re-opened branches stayed below threshold, so no false positives were added.
+None of the 7 missed gold labels triggered it, because the first pass had already
+returned something scoring at least 0.5. Recovery targets that other failure,
+where weak final evidence follows a misleading description. This benchmark has
+no such case, so it is a cost and safety check, not evidence of a quality gain.
+A document/passage corpus with distractor titles would test it properly.
