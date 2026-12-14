@@ -253,7 +253,8 @@ def cmd_eval(args, factory) -> int:
             config = taxonomy_config(use_choice=choice, **navigation_kwargs(args))
             runs.append(run_decisionrag(factory(**judge_kwargs(mode)), config, mode=mode, name=name))
         if args.mode == "all":
-            for run in keyword_tree_runs(factory, **navigation_kwargs(args)):
+            # a calibration is fit on taxonomy runs; keyword-tree runs keep their defaults
+            for run in keyword_tree_runs(factory, **navigation_kwargs(args, calibrated=False)):
                 runs.append(run)
     except JevError:
         write_report(runs, args.output)  # keep the runs that finished
@@ -422,6 +423,32 @@ def cmd_update_tree(args, factory=None) -> int:
     return 0
 
 
+def cmd_calibrate(args, factory=None) -> int:
+    from calibration import Calibrator, rooms_from_report, write_calibration
+    from evaluate import load_benchmark
+    from taxonomy_corpus import is_returnable, load_tree
+    report = json.loads(Path(args.report).read_text(encoding="utf-8"))
+    rooms = rooms_from_report(report, args.run, load_benchmark()["cases"])
+    _, root = load_tree()
+    result = Calibrator(root, is_returnable).fit(rooms)
+    write_calibration(result, args.out, source=str(args.report), run=args.run)
+
+    def line(label, summary):
+        print(f"{label:22s} micro-F1={summary['micro_f1']:.3f}  tp={summary['tp']} "
+              f"fp={summary['fp']} fn={summary['fn']}")
+    print(f"{args.run}: {result['rooms']} rooms, no model calls")
+    line("default (0.5, none)", result["default"])
+    line("in-sample (optimistic)", result["in_sample"])
+    line("leave-one-out", result["leave_one_out"])
+    print(f"chosen: tag_threshold={result['tag_threshold']} "
+          f"specificity_margin={result['specificity_margin']}")
+    print("fold choices: " + ", ".join(
+        f"({c['tag_threshold']}, {c['specificity_margin']}) x{c['folds']}"
+        for c in result["fold_choices"]))
+    print(f"wrote {args.out}; apply with --calibration {args.out}")
+    return 0
+
+
 def cmd_audit_tree(args, factory=None) -> int:
     from tree_builder import read_tree
     from tree_quality import audit_keyword_tree
@@ -444,8 +471,11 @@ def positive_int(value: str) -> int:
     return number
 
 
-def navigation_kwargs(args) -> dict:
+def navigation_kwargs(args, *, calibrated: bool = True) -> dict:
     options = {"level_k": tuple(args.level_k)}
+    if calibrated and getattr(args, "calibration", None):
+        from calibration import load_calibration
+        options.update(load_calibration(args.calibration))
     if args.recover:
         options.update(recover=args.recover, recover_below=args.recover_below)
     if args.choice_top is not None:
@@ -486,6 +516,7 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--mode", choices=["navigate", "flat", "separate"], default="navigate")
     t.add_argument("--no-choice", action="store_true")
     t.add_argument("--tree", choices=["taxonomy", "keywords"], default="taxonomy")
+    t.add_argument("--calibration", type=Path, help="calibration file from the calibrate command")
     common(t)
     t.set_defaults(func=cmd_tag)
 
@@ -507,6 +538,7 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--mode", choices=["navigate", "flat", "separate", "all"], default="navigate")
     e.add_argument("--no-choice", action="store_true")
     e.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    e.add_argument("--calibration", type=Path, help="calibration file from the calibrate command")
     common(e)
     e.set_defaults(func=cmd_eval)
 
@@ -530,6 +562,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="recommend a full rebuild once (added+removed)/base reaches this")
     common(u, retrieval=False)
     u.set_defaults(func=cmd_update_tree)
+    c = sub.add_parser("calibrate", help="fit tag threshold/specificity offline from an eval report")
+    c.add_argument("--report", type=Path, default=DEFAULT_OUTPUT)
+    c.add_argument("--run", default="decisionrag-navigate", help="run name inside the report")
+    c.add_argument("--out", type=Path, default=HERE / "out" / "calibration.json")
+    c.set_defaults(func=cmd_calibrate)
     a = sub.add_parser("audit-tree", help="inspect a keyword tree without model calls")
     a.add_argument("path", type=Path)
     a.set_defaults(func=cmd_audit_tree)
@@ -542,7 +579,7 @@ def main(argv: list[str] | None = None, env_paths: list[Path] | None = None) -> 
         env_paths = [HERE.parents[2] / ".env", HERE / ".env"]  # repo root, then local
     for path in env_paths:
         load_env(path)
-    if args.command in ("build-tree", "update-tree", "audit-tree"):
+    if args.command in ("build-tree", "update-tree", "audit-tree", "calibrate"):
         try:
             return args.func(args)  # these commands do not use a Jev judge
         except (ValueError, OSError) as error:
