@@ -59,16 +59,22 @@ def _state(query: str, candidates: Sequence[Node]) -> dict:
     return {"query": query, "candidates": lines}
 
 
+def _binary_question(question: str, index: int) -> dict:
+    return {"type": "noul", "instructions": question.format(n=index),
+            "criteria": {"true": "Present", "false": "Absent/negated"}}
+
+
 def build_binary_request(query: str, candidates: Sequence[Node], question: str) -> dict:
-    # Criteria are repeated per question, so keep them terse (a flat request has one question
-    # per unit); the full rule is stated once in the shared state.
-    criteria = {"true": "Present", "false": "Absent/negated"}
-    questions = {
-        f"c{i}": {"type": "noul", "instructions": question.format(n=i), "criteria": dict(criteria)}
-        for i in range(1, len(candidates) + 1)
-    }
+    # Keep the full rule and all candidate text in shared state, once per request.
+    questions = {f"c{i}": _binary_question(question, i)
+                 for i in range(1, len(candidates) + 1)}
     state = {**_state(query, candidates), "rule": BINARY_RULE}
     return {"state": state, "questions": questions}
+
+
+def _json_bytes(value) -> int:
+    # Match HttpTransport's UTF-8 serialization, including JSON escaping.
+    return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
 
 
 def build_choice_request(query: str, candidates: Sequence[Node], question: str) -> dict:
@@ -262,11 +268,15 @@ class JevJudge:
 
     def __init__(self, transport: Transport, model: str = MODEL,
                  max_per_request: int = 50, max_workers: int = 8,
-                 provider: str = "", rescore_top: int = 0):
+                 provider: str = "", rescore_top: int = 0,
+                 max_request_bytes: int | None = None):
         if max_per_request < 1 or max_workers < 1:
             raise ValueError("request size and worker count must be positive")
         if rescore_top < 0 or rescore_top > max_per_request or rescore_top == 1:
             raise ValueError("rescore_top must be 0 or between 2 and max_per_request")
+        if max_request_bytes is not None and max_request_bytes < 1:
+            raise ValueError("max_request_bytes must be positive")
+        self.max_request_bytes = max_request_bytes
         self.rescore_top = rescore_top
         self.provider = provider
         self.transport = transport
@@ -282,12 +292,43 @@ class JevJudge:
     def binary(self, query: str, candidates: Sequence[Node], question: str) -> dict[str, float]:
         candidates = list(candidates)
         build = lambda chunk: build_binary_request(query, chunk, question)
-        scores = self._run(candidates, build, parse_binary)
-        if self.rescore_top and len(candidates) > self.max_per_request:
+        chunks = self._binary_chunks(query, candidates, question)
+        scores = self._run(candidates, build, parse_binary, chunks=chunks)
+        if self.rescore_top and len(chunks) > 1:
             # Stable ties preserve corpus order, independent of worker completion order.
             short = sorted(candidates, key=lambda n: -scores[n.id])[:self.rescore_top]
-            scores.update(self._run(short, build, parse_binary))
+            scores.update(self._run(short, build, parse_binary, chunks=[short]))
         return scores
+
+    def _binary_chunks(self, query, candidates, question):
+        if self.max_request_bytes is None:
+            return [candidates[i:i + self.max_per_request]
+                    for i in range(0, len(candidates), self.max_per_request)]
+        base = _json_bytes({"model": self.model, **build_binary_request(query, [], question)})
+        chunks, chunk, used = [], [], base
+
+        def addition(node, index):
+            # Remove the outer quotes/braces already present in the empty body.
+            state_text = _json_bytes(f"{index}. {node.description}") - 2
+            question_text = _json_bytes({f"c{index}": _binary_question(question, index)}) - 2
+            # Between candidates: escaped newline in state plus comma+space in questions.
+            return state_text + question_text + (4 if index > 1 else 0)
+
+        for node in candidates:
+            index = len(chunk) + 1
+            extra = addition(node, index)
+            if chunk and (index > self.max_per_request or used + extra > self.max_request_bytes):
+                chunks.append(chunk)
+                chunk, used = [], base
+                extra = addition(node, 1)
+            if used + extra > self.max_request_bytes:
+                raise JevError(f"candidate {node.id!r} exceeds max_request_bytes="
+                               f"{self.max_request_bytes}; shorten its description or increase the budget")
+            chunk.append(node)
+            used += extra
+        if chunk:
+            chunks.append(chunk)
+        return chunks
 
     def choice(self, query: str, candidates: Sequence[Node], question: str) -> dict[str, float]:
         # One request, never split: probabilities are only comparable within one choice.
@@ -297,15 +338,25 @@ class JevJudge:
         return self._run(candidates, lambda chunk: build_choice_request(query, chunk, question),
                          parse_choice, size=max(len(candidates), 1))
 
-    def _run(self, candidates, build, parse, size: int | None = None) -> dict[str, float]:
+    def _run(self, candidates, build, parse, size: int | None = None,
+             *, chunks=None) -> dict[str, float]:
         candidates = list(candidates)
         if not candidates:
             return {}
         size = size or self.max_per_request
-        chunks = [candidates[i:i + size] for i in range(0, len(candidates), size)]
+        if chunks is None:
+            chunks = [candidates[i:i + size] for i in range(0, len(candidates), size)]
+        jobs = [(chunk, {"model": self.model, **build(chunk)}) for chunk in chunks]
+        # Preflight all bodies before any network calls. Choice/rescore stay unsplit.
+        if self.max_request_bytes is not None:
+            for _, body in jobs:
+                if _json_bytes(body) > self.max_request_bytes:
+                    raise JevError(f"shared request exceeds max_request_bytes={self.max_request_bytes}; "
+                                   "reduce the choice/rescore shortlist or increase the budget")
 
-        def one(chunk):
-            response = self.transport({"model": self.model, **build(chunk)})
+        def one(job):
+            chunk, body = job
+            response = self.transport(body)
             resp = response if isinstance(response, dict) else {}
             cost, estimated = _cost_of(resp)
             with self._lock:
@@ -317,10 +368,10 @@ class JevJudge:
             return parse(response, chunk)
 
         if len(chunks) == 1:
-            parts = [one(chunks[0])]
+            parts = [one(jobs[0])]
         else:
             with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-                parts = list(pool.map(one, chunks))
+                parts = list(pool.map(one, jobs))
         merged: dict[str, float] = {}
         for p in parts:
             merged.update(p)

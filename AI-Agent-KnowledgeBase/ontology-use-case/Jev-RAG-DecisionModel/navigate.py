@@ -24,7 +24,11 @@ class NavigationConfig:
     choice_question: str = "Which candidate is most relevant to the query?"
     returnable: Callable[[Node], bool] = lambda n: n.is_leaf
 
+    level_k: tuple[int, ...] = ()
+
     def __post_init__(self):
+        if self.k < 1 or any(k < 1 for k in self.level_k):
+            raise ValueError("branch budgets must be positive")
         if self.m < 0:
             raise ValueError("choice shortlist size m must be nonnegative")
 
@@ -78,23 +82,27 @@ def navigate(root: Node, query: str, judge: Judge, config: NavigationConfig) -> 
     nodes: dict[str, Node] = {}
     scores: dict[str, float] = {}
     trace: list[dict] = []
+    level = 0
     while candidates:
+        budget = config.level_k[level] if level < len(config.level_k) else config.k
         with _Stage(judge) as st:
             p = st.call("binary", query, candidates, config.binary_question)
         scores.update(p)
         nodes.update({c.id: c for c in candidates})
         internal = sorted((c for c in candidates if not c.is_leaf), key=lambda c: -p[c.id])
-        keep = [c for c in internal if p[c.id] >= config.keep_threshold][: config.k]
+        keep = [c for c in internal if p[c.id] >= config.keep_threshold][: budget]
         if not keep and internal and p[internal[0].id] >= config.floor:
             keep = [internal[0]]
         kept_ids = {c.id for c in keep}
         trace.append(st.record({
+            "level": level, "budget": budget, "judgment": "parallel_binary",
             "judged": [c.id for c in candidates],
             "p": dict(p),
             "kept": [c.id for c in keep],
             "pruned": [c.id for c in internal if c.id not in kept_ids],
         }))
         candidates = [child for c in keep for child in c.children]
+        level += 1
     units = [n for n in nodes.values() if config.returnable(n)]
     ranked = _tag_and_choose(units, scores, query, judge, config, trace)
     return Result(ranked, trace, time.perf_counter() - t0)
@@ -115,7 +123,8 @@ def score_units(units: Sequence[Node], query: str, judge: Judge, config: Navigat
                 scores.update(part)
         else:
             scores.update(st.call("binary", query, list(units), config.binary_question))
-    trace.append(st.record({"judged": [u.id for u in units], "p": dict(scores),
+    trace.append(st.record({"judgment": "independent_binary" if separate else "parallel_binary",
+                            "judged": [u.id for u in units], "p": dict(scores),
                             "kept": [], "pruned": []}))
     ranked = _tag_and_choose(list(units), scores, query, judge, config, trace)
     return Result(ranked, trace, time.perf_counter() - t0)
@@ -141,5 +150,6 @@ def _tag_and_choose(units: list[Node], scores: dict[str, float], query: str, jud
         for x in head:
             x.p_mul = p_mul[x.id]
         ranked = head + ranked[len(short):]
-        trace.append(st.record({"choice": [u.id for u in short], "p": p_mul}))
+        trace.append(st.record({"judgment": "multiple_choice",
+                                "choice": [u.id for u in short], "p": p_mul}))
     return ranked

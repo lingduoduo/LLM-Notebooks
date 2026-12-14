@@ -52,6 +52,28 @@ class NavigateTest(unittest.TestCase):
         r = navigate(Node("root", "r", kids), "q", j, NavigationConfig(k=4))
         self.assertEqual(len(r.trace[0]["kept"]), 4)
 
+    def test_level_budgets_navigate_deep_tree_without_scoring_pruned_leaves(self):
+        root = Node("root", "corpus", tuple(
+            Node(f"topic{i}", "topic", tuple(
+                Node(f"doc{i}{j}", "document", (leaf(f"p{i}{j}"),)) for j in range(2)))
+            for i in range(3)))
+        scores = {f"topic{i}": .9 for i in range(3)}
+        scores.update({f"doc{i}{j}": .8 for i in range(3) for j in range(2)})
+        scores.update({f"p{i}{j}": .7 for i in range(3) for j in range(2)})
+        judge = FakeJudge(scores)
+        result = navigate(root, "q", judge, NavigationConfig(k=4, level_k=(2, 1), use_choice=False))
+        self.assertEqual(ids(result), ["p00"])
+        self.assertEqual([stage["budget"] for stage in result.trace], [2, 1, 4])
+        self.assertEqual([stage["level"] for stage in result.trace], [0, 1, 2])
+        self.assertEqual(judge.calls, [("binary", ("topic0", "topic1", "topic2")),
+                                       ("binary", ("doc00", "doc01", "doc10", "doc11")),
+                                       ("binary", ("p00",))])
+
+    def test_nonpositive_branch_budgets_are_rejected(self):
+        for kwargs in ({"k": 0}, {"k": -1}, {"level_k": (2, 0)}, {"level_k": (-1,)}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                NavigationConfig(**kwargs)
+
     def test_floor_keeps_top_one(self):
         r = navigate(tree(), "q", FakeJudge({"A": .2, "B": .15}), NavigationConfig())
         self.assertEqual(r.trace[0]["kept"], ["A"])

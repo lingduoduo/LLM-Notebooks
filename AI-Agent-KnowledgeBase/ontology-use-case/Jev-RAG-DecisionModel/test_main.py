@@ -162,6 +162,37 @@ class CliTests(unittest.TestCase):
         self.assertEqual(factory().max_per_request, 50)
         self.assertEqual(factory(max_per_request=10_000).max_per_request, 10_000)
 
+    def test_cli_level_budgets_and_choice_shortlist_reach_evaluation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results.json"
+            code, _, _ = run(["eval", "--fake", "--level-k", "2", "1",
+                              "--choice-top", "0", "--output", str(path)])
+            self.assertEqual(code, 0)
+            rows = json.loads(path.read_text())[0]["rows"]
+            for row in rows:
+                self.assertEqual(row["trace"][0]["budget"], 2)
+                self.assertTrue(all("choice" not in stage for stage in row["trace"]))
+
+    def test_cli_context_budget_applies_to_flat_real_adapter(self):
+        from test_jev import FakeTransport
+        transport = FakeTransport()
+        def factory(**kwargs):
+            return jev.JevJudge(transport, **kwargs)
+        with mock.patch.object(cli, "make_judge_factory", return_value=(factory, None)):
+            code, _, err = run(["tag", "test", "--mode", "flat", "--no-choice",
+                                "--max-request-bytes", "1000"])
+        self.assertEqual(code, 0, err)
+        self.assertGreater(len(transport.bodies), 1)
+        self.assertTrue(all(len(json.dumps(body, ensure_ascii=False).encode("utf-8")) <= 1000
+                            for body in transport.bodies))
+
+    def test_cli_rejects_invalid_retrieval_budgets(self):
+        for argv in (["demo", "--max-request-bytes", "0"],
+                     ["demo", "--level-k", "0"], ["demo", "--choice-top", "256"]):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit) as raised:
+                run(argv)
+            self.assertEqual(raised.exception.code, 2)
+
     def test_tag_and_demo_print_usage_for_real_judge(self):
         judge = jev.JevJudge(FakeTransportOK(), max_per_request=10_000)
         with mock.patch.object(cli, "make_judge_factory",
