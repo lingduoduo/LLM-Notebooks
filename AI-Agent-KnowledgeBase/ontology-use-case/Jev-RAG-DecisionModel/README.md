@@ -524,6 +524,12 @@ Unicode one. Several false positives on the `participation` and
 This is one run on a 28-room benchmark with no separate tuning split, so read
 it as strong directional evidence, not a precise effect size.
 
+Full `eval --mode all` with grounded descriptions (micro-F1, before → after):
+navigate 0.452 → 0.648, navigate without choice 0.452 → 0.648, flat 0.571 →
+0.600, separate 0.240 → 0.253. The keyword-tree runs (0.481 and 0.407) don't use
+taxonomy descriptions and were unchanged. The plain keyword-matching baseline
+(0.679) still scores slightly above navigate on this small benchmark.
+
 Still open: for "BDSM themed room." the group `bdsm` scores 0.95, but because
 its children pass 0.5, the most-specific-wins rule returns the children instead.
 An offline simulation on the same scores tried preferring a child only when it
