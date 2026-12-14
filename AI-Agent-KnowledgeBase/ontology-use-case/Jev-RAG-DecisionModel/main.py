@@ -218,7 +218,8 @@ def cmd_eval(args, factory) -> int:
         kind = "est. cost" if r.get("cost_estimated") else "cost"
         print(f"{r['name']}: micro-F1={fmt(c['micro_f1'])} {kind}=${r['cost_usd']:.4f} "
               f"requests={r['requests']}")
-    print(f"wrote {args.output} and {Path(args.output).with_suffix('.md')}")
+    print(f"wrote {args.output}, {Path(args.output).with_suffix('.md')}, "
+          f"and {Path(args.output).with_suffix('.html')}")
     return 0
 
 
