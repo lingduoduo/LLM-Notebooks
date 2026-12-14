@@ -1,3 +1,9 @@
+> Historical ranking metrics: these runs used an evaluator that excluded
+> gold-positive queries with empty predictions from Hit@1/MRR. The current
+> evaluator counts those queries as misses. Regenerated ranking scores may be
+> lower; the historical values below have not been recomputed. F1, precision,
+> recall and false-positive metrics are unaffected by that denominator fix.
+
 # First live results (2026-10-29)
 
 Run: `python3 main.py eval --mode all` against TypeSafe's direct API, model

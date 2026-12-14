@@ -35,6 +35,18 @@ class EvaluateTest(unittest.TestCase):
         self.assertEqual(m["mrr"], 0.5)
         self.assertEqual(m["count"], 1)
 
+    def test_rank_metrics_count_empty_and_missing_predictions_as_misses(self):
+        cases = [{"id": "hit", "expected_concepts": ["a"]},
+                 {"id": "empty", "expected_concepts": ["b"]},
+                 {"id": "missing", "expected_concepts": ["c"]},
+                 {"id": "negative", "expected_concepts": []}]
+        rows = [{"case_id": "hit", "concept_ids": ["a"]},
+                {"case_id": "empty", "concept_ids": []}]
+        metrics = rank_metrics(cases, rows)
+        self.assertEqual(metrics["count"], 3)
+        self.assertAlmostEqual(metrics["hit_at_1"], 1 / 3)
+        self.assertAlmostEqual(metrics["mrr"], 1 / 3)
+
     def test_baselines_load(self):
         runs = run_baselines()
         self.assertEqual([r["name"] for r in runs], ["keyword", "minilm"])

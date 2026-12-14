@@ -159,6 +159,43 @@ class NavigateTest(unittest.TestCase):
         self.assertEqual(sep.ranked, seq.ranked)
         self.assertEqual(sep.trace[0]["requests"], 20)
 
+    def test_passage_profile_keeps_top_documents_even_with_low_absolute_scores(self):
+        root = Node("root", "corpus", (
+            Node("doc-a", "A", (leaf("a1"), leaf("a2"))),
+            Node("doc-b", "B", (leaf("b1"), leaf("b2"))),
+            Node("doc-c", "C", (leaf("c1"),)),
+        ))
+        judge = FakeJudge({"doc-a": .2, "doc-b": .15, "doc-c": .05,
+                           "a1": .4, "a2": .1, "b1": .45, "b2": .3, "c1": .99})
+        config = navigate_mod.retrieval_config(k=2, r=3, use_choice=False)
+        result = navigate(root, "q", judge, config)
+        self.assertEqual(ids(result), ["b1", "a1", "b2"])
+        self.assertEqual(result.trace[0]["kept"], ["doc-a", "doc-b"])
+        self.assertNotIn("c1", {i for _, candidates in judge.calls for i in candidates})
+
+    def test_global_top_r_and_choice_preserve_binary_scores_and_tail(self):
+        root = Node("root", "corpus", (
+            Node("doc-a", "A", (leaf("a1"), leaf("a2"))),
+            Node("doc-b", "B", (leaf("b1"), leaf("b2"))),
+        ))
+        judge = ChoiceStub({"doc-a": .9, "doc-b": .8, "a1": .6, "a2": .3,
+                            "b1": .7, "b2": .5}, {"a1": .9, "b1": .1})
+        result = navigate(root, "q", judge, navigate_mod.retrieval_config(k=2, r=3, m=2))
+        self.assertEqual(ids(result), ["a1", "b1", "b2"])
+        self.assertEqual([item.p_bin for item in result.ranked], [.6, .7, .5])
+        self.assertEqual([item.p_mul for item in result.ranked], [.9, .1, None])
+        self.assertEqual(judge.calls[-1], ("choice", ("b1", "a1")))
+
+    def test_bounded_top_r_ties_preserve_judged_order(self):
+        units = [leaf(str(i)) for i in range(100)]
+        result = score_units(units, "q", FakeJudge({n.id: .8 for n in units}),
+                             NavigationConfig(r=3, use_choice=False))
+        self.assertEqual(ids(result), ["0", "1", "2"])
+
+    def test_negative_top_r_is_rejected(self):
+        with self.assertRaises(ValueError):
+            NavigationConfig(r=-1)
+
     def test_top_r_caps_units(self):
         units = [leaf(i) for i in "wxyz"]
         j = FakeJudge({"w": .9, "x": .8, "y": .7, "z": .6})

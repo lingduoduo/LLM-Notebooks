@@ -23,7 +23,7 @@ TREE_STALE = "keyword tree is stale (keywords.csv changed); run: python main.py 
 from jev import JevError  # noqa: E402
 from keyword_corpus import KEYWORD_TREE_PATH, KEYWORDS_CSV  # noqa: E402
 from judge import FakeJudge  # noqa: E402
-from navigate import NavigationConfig, navigate  # noqa: E402
+from navigate import navigate, retrieval_config  # noqa: E402
 from tree import Node  # noqa: E402
 from tree_builder import DEFAULT_LLM_MODEL  # noqa: E402
 
@@ -161,7 +161,7 @@ def load_demo_tree(path: Path = DEMO_CORPUS) -> Node:
 
 def cmd_demo(args, factory) -> int:
     root = load_demo_tree()
-    config = NavigationConfig(k=2, tag_threshold=0.0, r=5,
+    config = retrieval_config(k=2, r=args.top_r if args.top_r is not None else 5,
                               m=args.choice_top if args.choice_top is not None else 5,
                               level_k=tuple(args.level_k), binary_question=DEMO_QUESTION,
                               choice_question="Which candidate contains the information needed "
@@ -307,6 +307,13 @@ def cmd_build_tree(args, factory=None) -> int:
     return 0
 
 
+def nonnegative_int(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be a nonnegative integer")
+    return number
+
+
 def positive_int(value: str) -> int:
     number = int(value)
     if number < 1:
@@ -318,6 +325,8 @@ def navigation_kwargs(args) -> dict:
     options = {"level_k": tuple(args.level_k)}
     if args.choice_top is not None:
         options["m"] = args.choice_top
+    if args.top_r is not None:
+        options["r"] = args.top_r
     return options
 
 
@@ -335,6 +344,8 @@ def build_parser() -> argparse.ArgumentParser:
                             help="UTF-8 JSON request budget; split binary pools but never choice")
             sp.add_argument("--level-k", type=positive_int, nargs="+", default=(), metavar="K",
                             help="branch budgets from root children down; deeper levels use default k")
+            sp.add_argument("--top-r", type=nonnegative_int, metavar="R",
+                            help="global inferred-result limit before choice reranking (0 selects none)")
             sp.add_argument("--choice-top", type=int, choices=range(256), metavar="N",
                             help="final choice shortlist size; 0 or 1 skips reranking")
 
