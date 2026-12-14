@@ -24,6 +24,10 @@ class NavigationConfig:
     choice_question: str = "Which candidate is most relevant to the query?"
     returnable: Callable[[Node], bool] = lambda n: n.is_leaf
 
+    def __post_init__(self):
+        if self.m < 0:
+            raise ValueError("choice shortlist size m must be nonnegative")
+
 
 @dataclass
 class Ranked:
@@ -128,7 +132,7 @@ def _tag_and_choose(units: list[Node], scores: dict[str, float], query: str, jud
     if config.r is not None:
         tags = tags[: config.r]
     ranked = [Ranked(u.id, scores[u.id]) for u in tags]
-    if config.use_choice and len(tags) >= 2:
+    if config.use_choice and min(len(tags), config.m) >= 2:
         short = tags[: config.m]
         with _Stage(judge) as st:
             q = st.call("choice", query, short, config.choice_question)
