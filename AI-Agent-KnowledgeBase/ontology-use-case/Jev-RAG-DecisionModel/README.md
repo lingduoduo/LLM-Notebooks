@@ -222,3 +222,54 @@ This measures request size, not model tokens, latency, or retrieval accuracy.
 The changed choice request shape has a new cache key; binary request keys remain
 the same. Validate live retrieval quality before relying on the compact prompt
 for a new corpus.
+
+## Context budgets and per-level navigation
+
+Binary screening has no 255-option limit. `max_per_request` is an operational
+batch-size setting (default 50), not a limit on the candidate pool. Binary chunks
+run concurrently, their independent P(Yes) scores are merged in corpus order,
+and the navigator chooses branches globally at that level. It never computes a
+softmax across candidates or searches the entire corpus by similarity.
+
+For variable-length descriptions, set a request-size budget as well:
+
+```
+python3 main.py tag "Private show with cosplay and latex" --tags bdsm latex --level-k 6 4 --choice-top 5 --max-request-bytes 32768
+python3 main.py eval --mode navigate --level-k 6 4 --choice-top 5 --max-request-bytes 32768
+```
+
+- `--max-request-bytes` bounds the full UTF-8 JSON body, including the model,
+  query, candidate descriptions, binary questions, and JSON escaping. Binary
+  packing accounts for these costs incrementally; requests are checked before
+  dispatch. Count and byte limits both apply. The default is no byte limit.
+  This is a serialized-request budget, **not an exact tokenizer/context-window
+  limit**; choose it conservatively for the model and corpus.
+- `--level-k 6 4` keeps at most 6 internal branches at level 0 (the root's
+  children), then 4 at level 1. Later levels fall back to `NavigationConfig.k`
+  (4 for taxonomy tagging, 2 for the demo). Existing threshold/floor rules still
+  apply. Budgets are positive integers. Traversal supports uneven trees, and
+  never judges descendants of a pruned branch.
+- `--choice-top 5` runs one final multiple-choice comparison over at most 5
+  returned candidates. Values 0 or 1 skip it; the Jev maximum remains 255.
+  Neither choice nor the optional joint binary rescore is split when it exceeds
+  the byte budget: reduce the shortlist or increase the budget instead.
+- A single binary candidate that cannot fit causes an error before any screening
+  requests for that pool are sent. Text is not silently truncated. If the final
+  choice/rescore is oversized, earlier screening calls may already have run.
+- Flat mode respects an explicit byte budget too; its preference for one shared
+  request does not override the cap. `--fake` applies navigation/shortlist
+  budgets but does not simulate Jev request-size packing.
+
+For another corpus, supply `Node(id, description, children)` nodes with short
+topic/document/section summaries and passage text at the leaves:
+
+```python
+judge = JevJudge(transport, max_request_bytes=32768, max_workers=8)
+config = NavigationConfig(level_k=(8, 4, 2), k=2, r=10, m=5)
+result = navigate(root, query, judge, config)
+```
+
+The navigation trace records the zero-based `level`, effective `budget`, and
+`judgment` kind (`parallel_binary` or final `multiple_choice`). Existing defaults
+preserve the previous traversal. Larger early-level budgets are a recall/cost
+tradeoff; accuracy improvements need evaluation on held-out cases.

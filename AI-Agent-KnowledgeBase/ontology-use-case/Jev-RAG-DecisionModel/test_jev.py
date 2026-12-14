@@ -106,6 +106,87 @@ class RequestTests(unittest.TestCase):
         for b in t.bodies:
             self.assertIn("c1", b["questions"])
 
+    def test_binary_pool_can_exceed_choice_option_limit(self):
+        transport = FakeTransport()
+        judge = jev.JevJudge(transport)
+        scores = judge.binary("q", nodes(300), "Is Candidate {n} relevant?")
+        self.assertEqual(len(scores), 300)
+        self.assertEqual(judge.requests, 6)
+        self.assertAlmostEqual(sum(scores.values()), 270.0)
+
+    def test_byte_budget_accounts_for_multi_digit_candidate_numbers(self):
+        candidates = nodes(12)
+        budget = len(json.dumps({"model": jev.MODEL, **jev.build_binary_request(
+            "q", candidates, "Candidate {n:02}?")}, ensure_ascii=False).encode("utf-8"))
+        transport = FakeTransport()
+        judge = jev.JevJudge(transport, max_request_bytes=budget)
+        self.assertEqual(len(judge.binary("q", candidates, "Candidate {n:02}?")), 12)
+        self.assertEqual(judge.requests, 1)
+
+    def test_binary_byte_budget_packs_unicode_and_escaped_text(self):
+        candidates = [Node(f"n{i}", '标题\n"quoted"\\' + '段落' * 12) for i in range(12)]
+        query, question = "寻找证据", "Is Candidate {n} relevant?"
+        budget = len(json.dumps({"model": jev.MODEL, **jev.build_binary_request(
+            query, candidates[:2], question)}, ensure_ascii=False).encode("utf-8"))
+        transport = FakeTransport()
+        judge = jev.JevJudge(transport, max_per_request=50, max_request_bytes=budget)
+        scores = judge.binary(query, candidates, question)
+        self.assertEqual(list(scores), [n.id for n in candidates])
+        self.assertEqual(judge.requests, 6)
+        self.assertTrue(all(len(body["questions"]) == 2 for body in transport.bodies))
+        self.assertTrue(all(len(json.dumps(body, ensure_ascii=False).encode("utf-8")) <= budget
+                            for body in transport.bodies))
+
+    def test_oversized_binary_node_fails_before_any_request(self):
+        transport = FakeTransport()
+        judge = jev.JevJudge(transport, max_request_bytes=1000)
+        with self.assertRaisesRegex(jev.JevError, "max_request_bytes"):
+            judge.binary("q", [Node("ok", "small"), Node("long", "x" * 2000)], "{n}")
+        self.assertEqual(len(transport.bodies), 0)
+
+    def test_choice_byte_budget_never_splits_distribution(self):
+        transport = FakeTransport()
+        judge = jev.JevJudge(transport, max_request_bytes=1000)
+        with self.assertRaisesRegex(jev.JevError, "max_request_bytes"):
+            judge.choice("q", [Node("a", "x" * 600), Node("b", "y" * 600)], "Which?")
+        self.assertEqual(len(transport.bodies), 0)
+
+    def test_byte_split_binary_rescores_finalists_once(self):
+        candidates = nodes(6)
+        query, question = "q", "Candidate {n}?"
+        budget = len(json.dumps({"model": jev.MODEL, **jev.build_binary_request(
+            query, candidates[:2], question)}, ensure_ascii=False).encode("utf-8"))
+        transport = FakeTransport()
+        judge = jev.JevJudge(transport, max_request_bytes=budget, rescore_top=2)
+        scores = judge.binary(query, candidates, question)
+        self.assertEqual(len(scores), 6)
+        self.assertEqual(judge.requests, 4)
+        self.assertEqual(transport.bodies[-1]["state"]["candidates"], "1. desc 0\n2. desc 1")
+
+    def test_oversized_rescore_is_not_silently_split(self):
+        candidates = nodes(6)
+        budget = len(json.dumps({"model": jev.MODEL, **jev.build_binary_request(
+            "q", candidates[:2], "{n}")}, ensure_ascii=False).encode("utf-8"))
+        transport = FakeTransport()
+        judge = jev.JevJudge(transport, max_request_bytes=budget, rescore_top=3)
+        with self.assertRaisesRegex(jev.JevError, "max_request_bytes"):
+            judge.binary("q", candidates, "{n}")
+        self.assertEqual(judge.requests, 3)  # screening only; no fragmented rescore
+
+    def test_binary_byte_batches_run_concurrently(self):
+        import threading
+        barrier = threading.Barrier(2, timeout=3)
+        transport = FakeTransport()
+        def synchronized(body):
+            barrier.wait()
+            return transport(body)
+        candidates = nodes(4)
+        budget = len(json.dumps({"model": jev.MODEL, **jev.build_binary_request(
+            "q", candidates[:2], "{n}")}, ensure_ascii=False).encode("utf-8"))
+        scores = jev.JevJudge(synchronized, max_workers=2, max_request_bytes=budget).binary(
+            "q", candidates, "{n}")
+        self.assertEqual(list(scores.values()), [.9, .9, .9, .9])
+
     def test_rescore_split_finalists_in_shared_context(self):
         transport = FakeTransport(cost=0.001)
 
@@ -139,7 +220,8 @@ class RequestTests(unittest.TestCase):
     def test_invalid_request_budgets_fail_early(self):
         for kwargs in ({"max_per_request": 0}, {"max_workers": 0},
                        {"rescore_top": -1}, {"rescore_top": 1},
-                       {"rescore_top": 51}):
+                       {"rescore_top": 51}, {"max_request_bytes": 0},
+                       {"max_request_bytes": -1}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 jev.JevJudge(FakeTransport(), **kwargs)
 

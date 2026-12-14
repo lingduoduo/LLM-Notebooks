@@ -14,7 +14,7 @@ DEMO_CORPUS = HERE / "examples" / "nolan_corpus.json"
 DEMO_QUERY = "Who is the main character in Christopher Nolan's film from the year 2000?"
 DEMO_QUESTION = "Is the information needed to answer the user's question in Candidate {n}?"
 NO_KEY = "No Jev API key: set TYPESAFE_API_KEY or OPENROUTER_API_KEY (or put it in .env), or pass --fake"
-FLAT_MAX_PER_REQUEST = 10_000  # flat mode judges every unit in one shared context
+FLAT_MAX_PER_REQUEST = 10_000  # flat prefers one context; an explicit byte budget still applies
 
 FAKE_TREE_PATH = HERE / "out" / "keyword_tree.fake.json"
 TREE_MISSING = "keyword tree not found at {path}; run: python main.py build-tree"
@@ -120,8 +120,9 @@ def cmd_tag_keywords(args, factory) -> int:
     from tree import walk
     leaves = {n.id: n for n in walk(root) if n.is_leaf}
     judge = factory()  # default 50 per request: 415 keywords in one request is too big
-    res = tag_room(root, judge, keyword_config(use_choice=not args.no_choice), args.subject,
-                   args.tags, self_declared=args.declared, mode=args.mode)
+    config = keyword_config(use_choice=not args.no_choice, **navigation_kwargs(args))
+    res = tag_room(root, judge, config, args.subject, args.tags,
+                   self_declared=args.declared, mode=args.mode)
     print("keyword [concept]  p_bin  p_mul  source")
     for r in res.ranked:
         leaf = leaves.get(r.id)
@@ -137,7 +138,7 @@ def cmd_tag(args, factory) -> int:
         return cmd_tag_keywords(args, factory)
     from taxonomy_corpus import load_tree, tag_room, taxonomy_config
     _, root = load_tree()
-    config = taxonomy_config(use_choice=not args.no_choice)
+    config = taxonomy_config(use_choice=not args.no_choice, **navigation_kwargs(args))
     judge = factory(**judge_kwargs(args.mode))
     res = tag_room(root, judge, config, args.subject, args.tags,
                    self_declared=args.declared, mode=args.mode)
@@ -160,7 +161,9 @@ def load_demo_tree(path: Path = DEMO_CORPUS) -> Node:
 
 def cmd_demo(args, factory) -> int:
     root = load_demo_tree()
-    config = NavigationConfig(k=2, tag_threshold=0.0, r=5, m=5, binary_question=DEMO_QUESTION,
+    config = NavigationConfig(k=2, tag_threshold=0.0, r=5,
+                              m=args.choice_top if args.choice_top is not None else 5,
+                              level_k=tuple(args.level_k), binary_question=DEMO_QUESTION,
                               choice_question="Which candidate contains the information needed "
                                               "to answer the user's question?")
     print(f"Query: {DEMO_QUERY}\n")
@@ -175,14 +178,14 @@ def cmd_demo(args, factory) -> int:
     return 0
 
 
-def keyword_tree_runs(factory):
+def keyword_tree_runs(factory, **navigation_options):
     """Yield the keyword-tree runs one at a time, so callers keep finished ones on error."""
     from evaluate import run_keyword_tree
     from keyword_corpus import keyword_config
     if check_keyword_tree(KEYWORD_TREE_PATH) is None:
         print(f"skipping keyword-tree runs: {KEYWORD_TREE_PATH} not found")
         return
-    config = keyword_config()
+    config = keyword_config(**navigation_options)
     yield run_keyword_tree(factory(), config, mode="navigate",
                            name="decisionrag-keyword-tree-navigate", tree_path=KEYWORD_TREE_PATH)
     # flat keeps the default 50 units per request (no FLAT_MAX_PER_REQUEST override)
@@ -201,10 +204,10 @@ def cmd_eval(args, factory) -> int:
     runs = []
     try:
         for mode, choice, name in plan:
-            runs.append(run_decisionrag(factory(**judge_kwargs(mode)),
-                                        taxonomy_config(use_choice=choice), mode=mode, name=name))
+            config = taxonomy_config(use_choice=choice, **navigation_kwargs(args))
+            runs.append(run_decisionrag(factory(**judge_kwargs(mode)), config, mode=mode, name=name))
         if args.mode == "all":
-            for run in keyword_tree_runs(factory):
+            for run in keyword_tree_runs(factory, **navigation_kwargs(args)):
                 runs.append(run)
     except JevError:
         write_report(runs, args.output)  # keep the runs that finished
@@ -304,14 +307,36 @@ def cmd_build_tree(args, factory=None) -> int:
     return 0
 
 
+def positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
+def navigation_kwargs(args) -> dict:
+    options = {"level_k": tuple(args.level_k)}
+    if args.choice_top is not None:
+        options["m"] = args.choice_top
+    return options
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="main.py", description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
 
-    def common(sp):
+    def common(sp, *, retrieval=True):
         sp.add_argument("--fake", action="store_true", help="use the offline FakeJudge")
         sp.add_argument("--rescore-top", type=int, choices=[0, *range(2, 51)], default=0,
                         metavar="N", help="jointly rescore top N candidates after split binary screening (0 disables)")
+
+        if retrieval:
+            sp.add_argument("--max-request-bytes", type=positive_int,
+                            help="UTF-8 JSON request budget; split binary pools but never choice")
+            sp.add_argument("--level-k", type=positive_int, nargs="+", default=(), metavar="K",
+                            help="branch budgets from root children down; deeper levels use default k")
+            sp.add_argument("--choice-top", type=int, choices=range(256), metavar="N",
+                            help="final choice shortlist size; 0 or 1 skips reranking")
 
     t = sub.add_parser("tag", help="tag one room")
     t.add_argument("subject")
@@ -339,7 +364,7 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--leaf-size", type=int, default=5)
     b.add_argument("--out", type=Path, default=None)
     b.add_argument("--llm-model", default=DEFAULT_LLM_MODEL)
-    common(b)
+    common(b, retrieval=False)
     b.set_defaults(func=cmd_build_tree)
     return p
 
@@ -353,9 +378,14 @@ def main(argv: list[str] | None = None, env_paths: list[Path] | None = None) -> 
     if args.command == "build-tree":
         return args.func(args)  # offline build: no Jev key needed
     factory, transport = make_judge_factory(args.fake)
-    if factory is not None and args.rescore_top:
+    judge_options = {}
+    if args.rescore_top:
+        judge_options["rescore_top"] = args.rescore_top
+    if args.max_request_bytes is not None:
+        judge_options["max_request_bytes"] = args.max_request_bytes
+    if factory is not None and judge_options:
         base_factory = factory
-        factory = lambda **kw: base_factory(rescore_top=args.rescore_top, **kw)
+        factory = lambda **kw: base_factory(**judge_options, **kw)
     if factory is None:
         print(NO_KEY, file=sys.stderr)
         return 2
