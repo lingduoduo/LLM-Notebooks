@@ -594,3 +594,60 @@ Limits: heading recovery is heuristic. Plain-text layout is the most brittle,
 and HTML that marks headings with styled `div`s instead of `h1`–`h6` has no
 sections. PDFs and other binary formats must be converted to text first. For
 corpora with no structure at all, use the clustering path (`build-tree`).
+
+## Calibrating tag thresholds offline
+
+The tag threshold (0.5) and the parent/child rule act only after navigation:
+they choose which already-judged units to report. Changing them never changes
+which nodes the decision model judges, so they can be refit from the P(Yes)
+scores recorded in an `eval` report, with no API calls:
+
+```
+python3 main.py eval --mode all                          # or any run that writes per-room traces
+python3 main.py calibrate --report out/report.json --run decisionrag-navigate --out out/calibration.json
+python3 main.py eval --mode navigate --calibration out/calibration.json
+python3 main.py tag "Private show tonight." --calibration out/calibration.json
+```
+
+`calibrate` searches tag thresholds 0.5–0.9 together with `specificity_margin`
+values (none, 0.1, 0.2 or 0.3). Ties go to the defaults. It prints three scores:
+the defaults, the chosen setting on the same rooms (optimistic), and
+**leave-one-out** cross-validation. In each cross-validation fold the setting is
+chosen on the other rooms and scored on the held-out one. It also prints how
+often each setting was chosen across folds, which shows how stable the choice is.
+
+`specificity_margin` (also `NavigationConfig(specificity_margin=m)`) relaxes
+"the most specific eligible unit wins." With a margin `m`, a child hides its
+parent only if it scores within `m` of the parent. A child scoring more than `m`
+below an eligible parent counts as inherited and is dropped: for example,
+`bondage` 0.65 under `bdsm` 0.95 for "BDSM themed room." The default, `None`,
+keeps the previous rule.
+
+A calibration is applied only to taxonomy runs. In `eval --mode all`, the
+keyword-tree runs keep their defaults, because their units are different.
+
+Results on the 28 labeled rooms (scores from the grounded-description `eval
+--mode all` run, micro-F1):
+
+| run | default 0.5 | leave-one-out | chosen | live with `--calibration` |
+|---|---|---|---|---|
+| navigate | 0.648 (FP 22) | **0.750** | 0.7, no margin (26 of 28 folds) | 0.821 (FP 7, FN 3), 90 requests instead of 97 |
+| flat | 0.600 (FP 30) | **0.898** | 0.9, no margin (28 of 28 folds) | 0.898 (FP 1, FN 4), 34 requests instead of 42 |
+
+The live calibrated runs reproduce the offline in-sample numbers exactly, which
+confirms that calibration and tagging share one rule (`navigate.eligible_units`).
+Fewer reported units also means smaller choice shortlists, which is why fewer
+requests are needed.
+
+How to read these numbers:
+- **Leave-one-out is the estimate to quote.** The live rows are in-sample: they
+  use thresholds fitted to these same rooms.
+- **All of it comes from one 28-room benchmark.** Leave-one-out reduces, but
+  doesn't remove, the optimism of choosing settings on the evaluation set.
+  Collect new labeled rooms before adopting a calibration as a default.
+- **Defaults are unchanged**, and no calibration file is committed.
+- **Flat mode separates better here.** It judges all 50 units in one context,
+  and its scores separate cleanly at 0.9. That is an observation about this
+  taxonomy size, not a general ranking of the modes.
+- **Calibrations go stale.** Refit when the judge version, question wording or
+  tree descriptions change.

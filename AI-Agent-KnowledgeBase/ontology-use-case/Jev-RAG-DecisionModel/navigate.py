@@ -31,6 +31,10 @@ class NavigationConfig:
     # branches once. 0 keeps the paper's strict never-expand-pruned behaviour.
     recover: int = 0
     recover_below: float = 0.5
+    # None: any eligible child hides its parent (most specific wins). A number m: a
+    # child hides its parent only if it scores within m of it, and a child scoring
+    # more than m below an eligible returnable parent is treated as inherited.
+    specificity_margin: float | None = None
 
     def __post_init__(self):
         if self.k < 1 or any(k < 1 for k in self.level_k):
@@ -41,6 +45,8 @@ class NavigationConfig:
             raise ValueError("choice shortlist size m must be nonnegative")
         if self.recover < 0:
             raise ValueError("recovery budget must be nonnegative")
+        if self.specificity_margin is not None and self.specificity_margin < 0:
+            raise ValueError("specificity_margin must be nonnegative")
 
 
 def retrieval_config(**overrides) -> NavigationConfig:
@@ -183,13 +189,32 @@ def score_units(units: Sequence[Node], query: str, judge: Judge, config: Navigat
     return Result(ranked, trace, time.perf_counter() - t0)
 
 
+def eligible_units(units: Sequence[Node], scores: dict[str, float], threshold: float,
+                   margin: float | None = None) -> list[Node]:
+    """Units to report, in input order, under the parent/child specificity rule."""
+    parent = {c.id: u for u in units for c in u.children}
+    result = []
+    for u in units:
+        s = scores[u.id]
+        if s < threshold:
+            continue
+        kids = [scores[c.id] for c in u.children if c.id in scores and scores[c.id] >= threshold]
+        if margin is None:
+            if kids:
+                continue
+        else:
+            if any(k >= s - margin for k in kids):
+                continue
+            p = parent.get(u.id)
+            if p is not None and scores.get(p.id, 0.0) >= threshold and s < scores[p.id] - margin:
+                continue
+        result.append(u)
+    return result
+
+
 def _tag_and_choose(units: list[Node], scores: dict[str, float], query: str, judge: Judge,
                     config: NavigationConfig, trace: list[dict]) -> list[Ranked]:
-    th = config.tag_threshold
-    eligible = (
-        u for u in units
-        if scores[u.id] >= th and not any(c.id in scores and scores[c.id] >= th for c in u.children)
-    )
+    eligible = eligible_units(units, scores, config.tag_threshold, config.specificity_margin)
     # Both paths preserve judged order on ties. A bounded result needs only O(r) space.
     tags = (sorted(eligible, key=lambda u: scores[u.id], reverse=True) if config.r is None
             else nlargest(config.r, eligible, key=lambda u: scores[u.id]))
