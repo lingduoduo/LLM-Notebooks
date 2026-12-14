@@ -152,3 +152,22 @@ For Python callers, use `JevJudge(..., rescore_top=50)`; the shortlist must fit
 This is an opt-in quality/cost tradeoff, not a measured accuracy improvement for
 this taxonomy. Compare evaluations with and without the flag before adopting it;
 shared rescoring does not calibrate scores of candidates left outside its context.
+
+## Visual evidence report
+
+Every `eval` also writes a self-contained `out/report.html` (or an HTML sibling
+of `--output`). Open it locally to compare case counts, retrieval requests,
+gold-concept recall, micro-F1 and cost. Expand each case to inspect returned,
+missing and extra concepts alongside the stage-by-stage expanded and pruned
+branches. No server, JavaScript, or additional dependencies are needed.
+
+```
+python3 main.py eval --mode all --fake
+open out/report.html
+```
+
+Fake-judge runs are labeled as wiring checks, not model-quality measurements.
+A missing gold concept is not automatically a pruning failure: scoring and
+thresholds can also omit it. Baselines without per-case rows show aggregate
+metrics only. The blue candidate flow and green returned-evidence emphasis borrow
+Figure 1's information-flow idea without claiming equal model capabilities.

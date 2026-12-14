@@ -7,6 +7,8 @@ from pathlib import Path
 
 from keyword_corpus import KEYWORD_TREE_PATH, load_keyword_tree, to_concepts
 from tree import walk
+from judge import FakeJudge
+from visual_report import write_visual_report
 from taxonomy_corpus import ONTOLOGY_DIR, load_tree, tag_room
 
 import utils  # noqa: E402  (ontology dir is on sys.path via taxonomy_corpus)
@@ -65,6 +67,7 @@ def _run_rooms(judge, name: str, row_for) -> dict:
         "requests": getattr(judge, "requests", 0),
         "provider": getattr(judge, "provider", "") or None,
         "models_seen": sorted(getattr(judge, "models_seen", ())),
+        "judge_kind": "fake" if isinstance(judge, FakeJudge) else "model",
         "cost_estimated": getattr(judge, "cost_estimated", False),
     }
 
@@ -185,3 +188,5 @@ def write_report(runs: list[dict], out_path: Path) -> None:
                 "includes cached responses, real spend is the cache misses.")
     lines += ["", note]
     out_path.with_suffix(".md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    write_visual_report(runs, _test_cases(load_benchmark()), out_path.with_suffix(".html"))

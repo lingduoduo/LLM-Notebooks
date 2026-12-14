@@ -49,6 +49,9 @@ class EvaluateTest(unittest.TestCase):
             write_report(runs, out)
             self.assertEqual(len(json.loads(out.read_text())), 3)
             self.assertIn("Hit@1", out.with_suffix(".md").read_text())
+            html = out.with_suffix(".html").read_text()
+            self.assertIn("Missing gold:", html)
+            self.assertIn("Offline fake judge", html)
 
 
     def test_write_report_latency_and_cost_columns(self):
