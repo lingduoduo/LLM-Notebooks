@@ -4,6 +4,7 @@ import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from heapq import nlargest
 
 from judge import Judge
 from tree import Node
@@ -29,8 +30,21 @@ class NavigationConfig:
     def __post_init__(self):
         if self.k < 1 or any(k < 1 for k in self.level_k):
             raise ValueError("branch budgets must be positive")
+        if self.r is not None and self.r < 0:
+            raise ValueError("result budget r must be nonnegative")
         if self.m < 0:
             raise ValueError("choice shortlist size m must be nonnegative")
+
+
+def retrieval_config(**overrides) -> NavigationConfig:
+    """Top-k branches -> global top-r passages -> optional head-only choice.
+
+    Passage retrieval uses ranking, rather than taxonomy tagging thresholds.
+    """
+    options = {"keep_threshold": 0.0, "floor": 0.0, "tag_threshold": 0.0,
+               "r": 10, "m": 5}
+    options.update(overrides)
+    return NavigationConfig(**options)
 
 
 @dataclass
@@ -89,10 +103,13 @@ def navigate(root: Node, query: str, judge: Judge, config: NavigationConfig) -> 
             p = st.call("binary", query, candidates, config.binary_question)
         scores.update(p)
         nodes.update({c.id: c for c in candidates})
-        internal = sorted((c for c in candidates if not c.is_leaf), key=lambda c: -p[c.id])
-        keep = [c for c in internal if p[c.id] >= config.keep_threshold][: budget]
-        if not keep and internal and p[internal[0].id] >= config.floor:
-            keep = [internal[0]]
+        internal = [c for c in candidates if not c.is_leaf]
+        keep = nlargest(budget, (c for c in internal if p[c.id] >= config.keep_threshold),
+                        key=lambda c: p[c.id])
+        if not keep and internal:
+            best = max(internal, key=lambda c: p[c.id])
+            if p[best.id] >= config.floor:
+                keep = [best]
         kept_ids = {c.id for c in keep}
         trace.append(st.record({
             "level": level, "budget": budget, "judgment": "parallel_binary",
@@ -133,13 +150,13 @@ def score_units(units: Sequence[Node], query: str, judge: Judge, config: Navigat
 def _tag_and_choose(units: list[Node], scores: dict[str, float], query: str, judge: Judge,
                     config: NavigationConfig, trace: list[dict]) -> list[Ranked]:
     th = config.tag_threshold
-    tags = [
+    eligible = (
         u for u in units
         if scores[u.id] >= th and not any(c.id in scores and scores[c.id] >= th for c in u.children)
-    ]
-    tags.sort(key=lambda u: -scores[u.id])  # stable sort: ties keep judged order
-    if config.r is not None:
-        tags = tags[: config.r]
+    )
+    # Both paths preserve judged order on ties. A bounded result needs only O(r) space.
+    tags = (sorted(eligible, key=lambda u: scores[u.id], reverse=True) if config.r is None
+            else nlargest(config.r, eligible, key=lambda u: scores[u.id]))
     ranked = [Ranked(u.id, scores[u.id]) for u in tags]
     if config.use_choice and min(len(tags), config.m) >= 2:
         short = tags[: config.m]

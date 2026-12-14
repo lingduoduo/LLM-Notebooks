@@ -36,7 +36,7 @@ def rank_metrics(cases: list[dict], rows: list[dict]) -> dict:
     for case in cases:
         gold = set(case["expected_concepts"])
         ids = by_id.get(case["id"], {}).get("concept_ids") or []
-        if not gold or not ids:
+        if not gold:
             continue
         n += 1
         rank = next((i for i, c in enumerate(ids, 1) if c in gold), None)

@@ -186,9 +186,18 @@ class CliTests(unittest.TestCase):
         self.assertTrue(all(len(json.dumps(body, ensure_ascii=False).encode("utf-8")) <= 1000
                             for body in transport.bodies))
 
+    def test_demo_top_r_limits_passages_before_choice(self):
+        code, out, err = run(["demo", "--fake", "--top-r", "1", "--choice-top", "5"])
+        self.assertEqual(code, 0, err)
+        final = out.split("final passage ranking:", 1)[1]
+        self.assertIn("1. ", final)
+        self.assertNotIn("2. ", final)
+        self.assertNotIn("choice over", out)
+
     def test_cli_rejects_invalid_retrieval_budgets(self):
         for argv in (["demo", "--max-request-bytes", "0"],
-                     ["demo", "--level-k", "0"], ["demo", "--choice-top", "256"]):
+                     ["demo", "--level-k", "0"], ["demo", "--choice-top", "256"],
+                     ["demo", "--top-r", "-1"]):
             with self.subTest(argv=argv), self.assertRaises(SystemExit) as raised:
                 run(argv)
             self.assertEqual(raised.exception.code, 2)

@@ -273,3 +273,55 @@ The navigation trace records the zero-based `level`, effective `budget`, and
 `judgment` kind (`parallel_binary` or final `multiple_choice`). Existing defaults
 preserve the previous traversal. Larger early-level budgets are a recall/cost
 tradeoff; accuracy improvements need evaluation on held-out cases.
+
+## Global passage selection
+
+For document/passage retrieval as in Figure 2, use the dedicated configuration:
+
+```python
+from navigate import navigate, retrieval_config
+
+config = retrieval_config(k=4, level_k=(8, 4), r=10, m=5)
+result = navigate(root, query, judge, config)
+```
+
+This ranks branches by P(Yes) and keeps top-k regardless of their absolute
+scores, then selects the **global top-r leaves across the retained documents**.
+Finally, one optional choice request reorders only the top `min(m, r)` passages;
+the remaining binary-ranked tail and the original `p_bin` scores are preserved.
+It does not apply the taxonomy tag threshold to passage retrieval. On an
+irrelevant query it can still return the best available passages; it is not an
+abstaining classifier. Taxonomy tagging retains its existing thresholds.
+
+The Nolan demo uses this retrieval configuration:
+
+```
+python3 main.py demo --level-k 2 --top-r 3 --choice-top 2
+python3 main.py demo --fake --top-r 1
+```
+
+`--top-r` is also available for `tag` and `eval`, where it caps inferred results
+after taxonomy thresholds and before choice. Explicit self-declarations are
+added by the taxonomy adapter afterward and are not removed by this cap. Zero
+selects no inferred results; negative values are rejected. Without the flag,
+taxonomy tagging remains uncapped and the demo returns at most five passages.
+
+For bounded k/r, selection uses heaps instead of fully sorting every candidate:
+O(n log k) branch selection and O(n log r) passage selection, with O(r) auxiliary
+space for the passage shortlist. Equal-score candidates retain their judged
+order; pruned branches are listed in corpus order in the trace. When `r=None`,
+all eligible results are still sorted and returned.
+
+An offline 100,000-leaf fixture (`p0` through `p99999`, scores
+`((i * 7919) % 100003) / 100003`, tag threshold 0, r=10, choice disabled)
+produced identical top-10 IDs before and after this change. Starting
+`tracemalloc` after allocating the nodes and score map, the selection call's
+peak allocation fell from 4,801,576 to 4,832 bytes. This is selection workspace,
+not total corpus memory, and does not demonstrate lower API latency or better
+retrieval accuracy. Eligibility checks still visit every scored candidate.
+
+Ranking evaluation now includes **every gold-positive query** in Hit@1/MRR,
+including empty and missing prediction rows as zero-valued misses. This avoids
+hiding queries lost to pruning or thresholds. Regenerated ranking metrics can
+therefore be lower than archived reports in `RESULTS.md`; those historical
+numbers have not been recomputed.
