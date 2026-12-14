@@ -224,7 +224,7 @@ def cmd_ask(args, factory) -> int:
     return 0
 
 
-def keyword_tree_runs(factory, **navigation_options):
+def keyword_tree_runs(factory, workers: int = 1, **navigation_options):
     """Yield the keyword-tree runs one at a time, so callers keep finished ones on error."""
     from evaluate import run_keyword_tree
     from keyword_corpus import keyword_config
@@ -232,10 +232,10 @@ def keyword_tree_runs(factory, **navigation_options):
         print(f"skipping keyword-tree runs: {KEYWORD_TREE_PATH} not found")
         return
     config = keyword_config(**navigation_options)
-    yield run_keyword_tree(factory(), config, mode="navigate",
+    yield run_keyword_tree(factory(), config, mode="navigate", workers=workers,
                            name="decisionrag-keyword-tree-navigate", tree_path=KEYWORD_TREE_PATH)
     # flat keeps the default 50 units per request (no FLAT_MAX_PER_REQUEST override)
-    yield run_keyword_tree(factory(), config, mode="flat",
+    yield run_keyword_tree(factory(), config, mode="flat", workers=workers,
                            name="decisionrag-keyword-flat", tree_path=KEYWORD_TREE_PATH)
 
 
@@ -251,10 +251,12 @@ def cmd_eval(args, factory) -> int:
     try:
         for mode, choice, name in plan:
             config = taxonomy_config(use_choice=choice, **navigation_kwargs(args))
-            runs.append(run_decisionrag(factory(**judge_kwargs(mode)), config, mode=mode, name=name))
+            runs.append(run_decisionrag(factory(**judge_kwargs(mode)), config, mode=mode, name=name,
+                                        workers=args.workers))
         if args.mode == "all":
             # a calibration is fit on taxonomy runs; keyword-tree runs keep their defaults
-            for run in keyword_tree_runs(factory, **navigation_kwargs(args, calibrated=False)):
+            for run in keyword_tree_runs(factory, args.workers,
+                                         **navigation_kwargs(args, calibrated=False)):
                 runs.append(run)
     except JevError:
         write_report(runs, args.output)  # keep the runs that finished
@@ -539,6 +541,8 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--no-choice", action="store_true")
     e.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     e.add_argument("--calibration", type=Path, help="calibration file from the calibrate command")
+    e.add_argument("--workers", type=positive_int, default=4,
+                   help="rooms evaluated concurrently (1 = sequential); results are identical")
     common(e)
     e.set_defaults(func=cmd_eval)
 

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import copy
+
 from collections.abc import Mapping, Sequence
 from typing import Protocol
 
@@ -18,6 +20,14 @@ class FakeJudge:
     def __init__(self, scores: Mapping[str, float] | None = None):
         self.scores = scores
         self.calls: list[tuple[str, tuple[str, ...]]] = []
+
+    def fork(self) -> FakeJudge:
+        twin = copy.copy(self)  # keeps subclass behaviour and settings
+        twin.calls = []
+        return twin
+
+    def absorb(self, other: FakeJudge) -> None:
+        self.calls.extend(other.calls)
 
     def binary(self, query: str, candidates: Sequence[Node], question: str) -> dict[str, float]:
         self.calls.append(("binary", tuple(n.id for n in candidates)))
