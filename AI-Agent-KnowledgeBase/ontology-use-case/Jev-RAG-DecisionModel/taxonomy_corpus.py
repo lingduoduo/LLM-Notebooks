@@ -18,7 +18,11 @@ from tree import Node, walk  # noqa: E402
 ROOT_ID = "__root__"
 
 
-def build_tree(taxonomy: dict, keyword_rows: Iterable[dict], max_examples: int = 8) -> Node:
+MAX_COVERED = 24  # descendant labels listed in a group description
+
+
+def build_tree(taxonomy: dict, keyword_rows: Iterable[dict], max_examples: int = 8,
+               max_covered: int = MAX_COVERED) -> Node:
     examples: dict[str, list[str]] = {}
     for row in keyword_rows:
         if row["review_status"] == "excluded":
@@ -37,8 +41,26 @@ def build_tree(taxonomy: dict, keyword_rows: Iterable[dict], max_examples: int =
             n = by_id.get(n["parent_id"])
         return " > ".join(reversed(labels))
 
+    def covered(n: dict) -> str:
+        """Descendant labels, nested one level: 'Group (Concept, Concept), ...'."""
+        parts = []
+        for c in kids.get(n["id"], []):
+            sub = [g["label"] for g in kids.get(c["id"], [])]
+            parts.append(f"{c['label']} ({', '.join(sub)})" if sub else c["label"])
+        text, count = [], 0
+        for part in parts:
+            count += 1 + part.count(",") + ("(" in part)
+            if text and count > max_covered:
+                text.append("...")
+                break
+            text.append(part)
+        return ", ".join(text)
+
     def make(n: dict) -> Node:
         desc = f"{n['label']} — {path(n)}"
+        if kids.get(n["id"]) and max_covered:
+            # A routing label alone is often too vague to judge; name what the branch holds.
+            desc += f"; covers: {covered(n)}"
         ex = examples.get(n["id"], [])[:max_examples]
         if ex:
             desc += f" (e.g. {', '.join(ex)})"

@@ -2,7 +2,7 @@ import unittest
 
 from judge import FakeJudge
 from navigate import Ranked, Result
-from taxonomy_corpus import (is_returnable, load_tree, room_query, tag_room,
+from taxonomy_corpus import (build_tree, is_returnable, load_tree, room_query, tag_room,
                              taxonomy_config)
 from tree import walk
 import utils
@@ -36,6 +36,21 @@ class TaxonomyCorpusTest(unittest.TestCase):
             for kw in excluded:
                 self.assertNotIn(f" {kw},", n.description + ",")
                 self.assertFalse(n.description.endswith(f" {kw})"))
+
+    def test_group_descriptions_name_their_descendants(self):
+        self.assertIn("covers: Public Live, Private Show, Group Show",
+                      self.nodes["broadcast_mode"].description)
+        self.assertIn("Broadcast Mode (Public Live, Private Show, Group Show)",
+                      self.nodes["performance_format"].description)
+        self.assertNotIn("covers:", self.nodes["private_show"].description)
+
+    def test_covered_labels_are_bounded(self):
+        taxonomy, _ = load_tree()
+        root = build_tree(taxonomy, utils.load_keyword_rows(), max_covered=3)
+        top = next(n for n in root.children if n.id == "performance_format")
+        self.assertIn("...", top.description)
+        plain = build_tree(taxonomy, utils.load_keyword_rows(), max_covered=0)
+        self.assertNotIn("covers:", next(n for n in plain.children).description)
 
     def test_room_query_empty(self):
         self.assertEqual(room_query("", []), "Subject: \nTags: (none)")
