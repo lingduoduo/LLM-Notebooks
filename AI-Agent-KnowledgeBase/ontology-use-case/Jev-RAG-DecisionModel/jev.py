@@ -238,7 +238,12 @@ class JevJudge:
 
     def __init__(self, transport: Transport, model: str = MODEL,
                  max_per_request: int = 50, max_workers: int = 8,
-                 provider: str = ""):
+                 provider: str = "", rescore_top: int = 0):
+        if max_per_request < 1 or max_workers < 1:
+            raise ValueError("request size and worker count must be positive")
+        if rescore_top < 0 or rescore_top > max_per_request or rescore_top == 1:
+            raise ValueError("rescore_top must be 0 or between 2 and max_per_request")
+        self.rescore_top = rescore_top
         self.provider = provider
         self.transport = transport
         self.model = model
@@ -251,8 +256,14 @@ class JevJudge:
         self._lock = threading.Lock()
 
     def binary(self, query: str, candidates: Sequence[Node], question: str) -> dict[str, float]:
-        return self._run(candidates, lambda chunk: build_binary_request(query, chunk, question),
-                         parse_binary)
+        candidates = list(candidates)
+        build = lambda chunk: build_binary_request(query, chunk, question)
+        scores = self._run(candidates, build, parse_binary)
+        if self.rescore_top and len(candidates) > self.max_per_request:
+            # Stable ties preserve corpus order, independent of worker completion order.
+            short = sorted(candidates, key=lambda n: -scores[n.id])[:self.rescore_top]
+            scores.update(self._run(short, build, parse_binary))
+        return scores
 
     def choice(self, query: str, candidates: Sequence[Node], question: str) -> dict[str, float]:
         # One request, never split: probabilities are only comparable within one choice.

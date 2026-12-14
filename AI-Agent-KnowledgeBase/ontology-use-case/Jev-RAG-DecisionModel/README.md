@@ -127,3 +127,28 @@ Every Jev response is cached under `.cache/jev/<provider>/` (keyed by the reques
 ## Plugging in another corpus
 
 Build a tree of `tree.Node(id, description, children)` where each description is what the judge sees (a title for a document, the text for a passage), then pick a `NavigationConfig` (`k`, thresholds, `binary_question` containing `{n}`, and `returnable` to say which nodes can be answers) and call `navigate(root, query, judge, config)`. `main.py`'s `load_demo_tree` is a ten-line example.
+
+## Shared-context refinement for split levels
+
+Section 3.4 of [DecisionRAG](https://arxiv.org/pdf/2610.35868) suggests
+comparing screening finalists together after a large level is split into requests.
+Enable this optional refinement with:
+
+```
+python3 main.py tag "Private show with cosplay and latex" --rescore-top 50
+python3 main.py eval --mode navigate --rescore-top 50
+```
+
+`--rescore-top N` accepts 0 (default, disabled) or 2–50. After a binary pool
+exceeds the judge's request size, its top N candidates are judged again in one
+shared binary context. Their scores replace their screening scores; other scores
+remain available, so a finalist whose score drops can fall below another candidate.
+Ties use corpus order. This adds exactly one request per split binary call, counted
+in stage traces, costs, and the existing cache. It never splits the final choice
+request or adds calls to unsplit pools. In `--fake` mode the option has no effect.
+For Python callers, use `JevJudge(..., rescore_top=50)`; the shortlist must fit
+`max_per_request`.
+
+This is an opt-in quality/cost tradeoff, not a measured accuracy improvement for
+this taxonomy. Compare evaluations with and without the flag before adopting it;
+shared rescoring does not calibrate scores of candidates left outside its context.

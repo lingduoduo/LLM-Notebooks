@@ -309,6 +309,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     def common(sp):
         sp.add_argument("--fake", action="store_true", help="use the offline FakeJudge")
+        sp.add_argument("--rescore-top", type=int, choices=[0, *range(2, 51)], default=0,
+                        metavar="N", help="jointly rescore top N candidates after split binary screening (0 disables)")
 
     t = sub.add_parser("tag", help="tag one room")
     t.add_argument("subject")
@@ -350,6 +352,9 @@ def main(argv: list[str] | None = None, env_paths: list[Path] | None = None) -> 
     if args.command == "build-tree":
         return args.func(args)  # offline build: no Jev key needed
     factory, transport = make_judge_factory(args.fake)
+    if factory is not None and args.rescore_top:
+        base_factory = factory
+        factory = lambda **kw: base_factory(rescore_top=args.rescore_top, **kw)
     if factory is None:
         print(NO_KEY, file=sys.stderr)
         return 2

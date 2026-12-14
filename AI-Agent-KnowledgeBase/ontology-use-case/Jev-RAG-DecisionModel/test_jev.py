@@ -80,6 +80,43 @@ class RequestTests(unittest.TestCase):
         for b in t.bodies:
             self.assertIn("c1", b["questions"])
 
+    def test_rescore_split_finalists_in_shared_context(self):
+        transport = FakeTransport(cost=0.001)
+
+        def contextual(body):
+            response = transport(body)
+            # The shared finalist comparison reverses the first two candidates.
+            if body["state"]["candidates"] == "1. desc 0\n2. desc 1":
+                response["answers"]["c1"]["noul"] = .91
+                response["answers"]["c2"]["noul"] = .99
+            return response
+
+        judge = jev.JevJudge(contextual, max_per_request=3, rescore_top=2)
+        scores = judge.binary("q", nodes(7), "Candidate {n}?")
+        self.assertEqual(len(scores), 7)
+        self.assertEqual(judge.requests, 4)  # three screening chunks plus one rescore
+        self.assertAlmostEqual(judge.cost_usd, .004)
+        self.assertEqual(transport.bodies[-1]["state"]["candidates"],
+                         "1. desc 0\n2. desc 1")
+        self.assertEqual(max(scores, key=scores.get), "n1")
+        self.assertEqual(scores["n6"], .9)
+
+    def test_rescore_skips_unsplit_and_empty_pools(self):
+        transport = FakeTransport()
+        judge = jev.JevJudge(transport, max_per_request=3, rescore_top=2)
+        self.assertEqual(judge.binary("q", [], "{n}"), {})
+        judge.binary("q", nodes(3), "{n}")
+        self.assertEqual(judge.requests, 1)
+        judge.choice("q", nodes(3), "Which?")
+        self.assertEqual(judge.requests, 2)
+
+    def test_invalid_request_budgets_fail_early(self):
+        for kwargs in ({"max_per_request": 0}, {"max_workers": 0},
+                       {"rescore_top": -1}, {"rescore_top": 1},
+                       {"rescore_top": 51}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                jev.JevJudge(FakeTransport(), **kwargs)
+
     def test_choice_never_splits(self):
         t = FakeTransport()
         j = jev.JevJudge(t, max_per_request=5)
