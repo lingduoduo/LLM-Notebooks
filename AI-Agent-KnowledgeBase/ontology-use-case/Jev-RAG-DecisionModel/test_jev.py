@@ -70,6 +70,32 @@ class RequestTests(unittest.TestCase):
         self.assertEqual(q["type"], "choice")
         self.assertEqual(set(q["criteria"]), {"a", "b"})
 
+    def test_choice_keeps_each_passage_only_once(self):
+        cands = [Node("a", "Leonard Shelby is the protagonist."),
+                 Node("b", "Nolan directed the film.")]
+        body = jev.build_choice_request("Who is the protagonist?", cands, "Which?")
+        encoded = json.dumps(body)
+        for node in cands:
+            self.assertEqual(encoded.count(node.description), 1)
+        self.assertEqual(body["questions"][jev.CHOICE_KEY]["criteria"],
+                         {"a": "Candidate 1 in state.candidates",
+                          "b": "Candidate 2 in state.candidates"})
+
+    def test_single_choice_is_deterministic_without_a_request(self):
+        transport = FakeTransport()
+        judge = jev.JevJudge(transport)
+        self.assertEqual(judge.choice("q", nodes(1), "Which?"), {"n0": 1.0})
+        self.assertEqual(judge.requests, 0)
+        self.assertEqual(transport.bodies, [])
+
+    def test_choice_rejects_oversized_or_duplicate_options_before_sending(self):
+        for candidates in (nodes(256), [Node("same", "first"), Node("same", "second")]):
+            transport = FakeTransport()
+            judge = jev.JevJudge(transport)
+            with self.subTest(count=len(candidates)), self.assertRaises(jev.JevError):
+                judge.choice("q", candidates, "Which?")
+            self.assertEqual(transport.bodies, [])
+
     def test_split_at_max_per_request(self):
         t = FakeTransport()
         j = jev.JevJudge(t, max_per_request=50)
@@ -172,6 +198,27 @@ class ParseTests(unittest.TestCase):
                     {"type": "noul", "probabilities": {"a": 1.0}}):
             with self.subTest(ans=ans), self.assertRaises(jev.JevError):
                 jev.parse_choice({"answers": {"most_relevant": ans}}, [Node("a", "x")])
+
+    def test_choice_rejects_invalid_distributions(self):
+        for probabilities in ({}, {"a": .9, "b": .9}, {"a": .2, "b": .3},
+                              {"a": .5, "unexpected": .5}):
+            response = {"answers": {jev.CHOICE_KEY: {"type": "choice",
+                                                     "probabilities": probabilities}}}
+            with self.subTest(probabilities=probabilities), self.assertRaises(jev.JevError):
+                jev.parse_choice(response, [Node("a", "x"), Node("b", "y")])
+
+    def test_choice_accepts_rounding_without_renormalizing(self):
+        response = {"answers": {jev.CHOICE_KEY: {"type": "choice", "probabilities": {
+            "a": .3333, "b": .3333, "c": .3333}}}}
+        self.assertEqual(jev.parse_choice(response, [Node(i, i) for i in "abc"]),
+                         {"a": .3333, "b": .3333, "c": .3333})
+
+    def test_binary_probabilities_are_not_normalized_across_candidates(self):
+        response = {"answers": {f"c{i}": {"type": "noul", "noul": p}
+                                 for i, p in enumerate((.96, .81, .07), 1)}}
+        scores = jev.parse_binary(response, nodes(3))
+        self.assertEqual(scores, {"n0": .96, "n1": .81, "n2": .07})
+        self.assertAlmostEqual(sum(scores.values()), 1.84)
 
     def test_error_body_raises_jev_error(self):
         resp = {"error": {"code": 400, "message": "bad"}}
@@ -308,6 +355,31 @@ class CacheTests(unittest.TestCase):
             self.assertEqual(len(calls), 2)
             self.assertEqual(list(Path(d).glob("*")), [])
             self.assertEqual((c.hits, c.misses), (0, 2))
+
+    def test_invalid_choice_distribution_is_not_cached(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def invalid(body):
+                return {"answers": {jev.CHOICE_KEY: {"type": "choice",
+                                                     "probabilities": {"a": .9, "b": .9}}}}
+            transport = jev.CachedTransport(invalid, Path(directory))
+            judge = jev.JevJudge(transport)
+            with self.assertRaises(jev.JevError):
+                judge.choice("q", [Node("a", "x"), Node("b", "y")], "Which?")
+            self.assertEqual(list(Path(directory).glob("*.json")), [])
+
+    def test_invalid_legacy_cache_entry_is_refetched(self):
+        with tempfile.TemporaryDirectory() as directory:
+            inner = FakeTransport()
+            transport = jev.CachedTransport(inner, Path(directory))
+            judge = jev.JevJudge(transport)
+            candidates = [Node("a", "x"), Node("b", "y")]
+            judge.choice("q", candidates, "Which?")
+            cache_path, = Path(directory).glob("*.json")
+            cache_path.write_text(json.dumps({"answers": {jev.CHOICE_KEY: {
+                "type": "choice", "probabilities": {"a": .9, "b": .9}}}}))
+            self.assertEqual(judge.choice("q", candidates, "Which?"), {"a": .5, "b": .5})
+            self.assertEqual(len(inner.bodies), 2)
+            self.assertEqual((transport.hits, transport.misses), (0, 2))
 
     def test_valid_response_is_cached(self):
         with tempfile.TemporaryDirectory() as d:

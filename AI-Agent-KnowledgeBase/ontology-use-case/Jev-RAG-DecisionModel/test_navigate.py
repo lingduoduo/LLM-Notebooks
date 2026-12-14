@@ -93,6 +93,19 @@ class NavigateTest(unittest.TestCase):
         self.assertEqual(ids(r), ["a1"])
         self.assertNotIn("choice", [m for m, _ in j.calls])
 
+    def test_choice_skips_shortlists_with_fewer_than_two_options(self):
+        for m in (0, 1):
+            judge = FakeJudge({"x": .9, "y": .8})
+            result = score_units([leaf("x"), leaf("y")], "q", judge, NavigationConfig(m=m))
+            with self.subTest(m=m):
+                self.assertEqual(ids(result), ["x", "y"])
+                self.assertTrue(all(item.p_mul is None for item in result.ranked))
+                self.assertEqual([kind for kind, _ in judge.calls], ["binary"])
+
+    def test_negative_choice_shortlist_is_rejected(self):
+        with self.assertRaises(ValueError):
+            NavigationConfig(m=-1)
+
     def test_choice_missing_option_is_zero(self):
         j = ChoiceStub({"A": .9, "a1": .9, "a2": .8, "c": .7}, {"a2": 1.0})
         r = navigate(tree(), "q", j, NavigationConfig())

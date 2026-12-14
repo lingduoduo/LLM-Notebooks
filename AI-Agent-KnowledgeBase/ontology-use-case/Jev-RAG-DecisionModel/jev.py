@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import math
 import threading
 import time
 import urllib.error
@@ -22,6 +23,8 @@ RETRY_DELAYS = (1, 2, 4)  # seconds between attempts for 429/5xx/network errors
 USER_AGENT = "jev-decisionrag-prototype/0.1"
 USD_PER_INPUT_TOKEN = 0.042e-6  # estimate used when a response reports no usage.cost
 CHOICE_KEY = "most_relevant"
+MAX_CHOICE_OPTIONS = 255
+CHOICE_SUM_TOLERANCE = 1e-3  # allow rounded probabilities without repairing bad answers
 BINARY_RULE = ("Present: the candidate is actually present in or relevant to the query. "
                "Absent/negated: it is absent, only mentioned negated, or unrelated.")
 
@@ -69,10 +72,16 @@ def build_binary_request(query: str, candidates: Sequence[Node], question: str) 
 
 
 def build_choice_request(query: str, candidates: Sequence[Node], question: str) -> dict:
+    """Put passages in shared state once; options refer to their numbered entries."""
+    if not 2 <= len(candidates) <= MAX_CHOICE_OPTIONS:
+        raise JevError(f"choice requires 2–{MAX_CHOICE_OPTIONS} candidates")
+    if len({n.id for n in candidates}) != len(candidates):
+        raise JevError("choice candidate ids must be unique")
     return {
         "state": _state(query, candidates),
         "questions": {CHOICE_KEY: {"type": "choice", "instructions": question,
-                                   "criteria": {n.id: n.description for n in candidates}}},
+                                   "criteria": {n.id: f"Candidate {i} in state.candidates"
+                                                for i, n in enumerate(candidates, 1)}}},
     }
 
 
@@ -119,9 +128,19 @@ def parse_binary(response: dict, candidates: Sequence[Node]) -> dict[str, float]
     return {n.id: _noul(response, f"c{i}") for i, n in enumerate(candidates, 1)}
 
 
+def _choice_distribution(response: dict, key: str, options: Sequence[str]) -> dict[str, float]:
+    probs = _probabilities(response, key)
+    if set(probs) - set(options):
+        raise JevError(f"answer {key!r} includes unknown choice options")
+    values = {opt: _prob(probs.get(opt, 0.0), f"probability of {opt!r}") for opt in options}
+    total = math.fsum(values.values())
+    if not math.isclose(total, 1.0, rel_tol=0.0, abs_tol=CHOICE_SUM_TOLERANCE):
+        raise JevError(f"answer {key!r} choice probabilities must sum to 1 (got {total})")
+    return values
+
+
 def parse_choice(response: dict, candidates: Sequence[Node]) -> dict[str, float]:
-    probs = _probabilities(response, CHOICE_KEY)
-    return {n.id: _prob(probs.get(n.id, 0.0), f"probability of {n.id!r}") for n in candidates}
+    return _choice_distribution(response, CHOICE_KEY, [n.id for n in candidates])
 
 
 def validate_response(body: dict, response: dict) -> None:
@@ -131,8 +150,7 @@ def validate_response(body: dict, response: dict) -> None:
         if q.get("type") == "noul":
             _noul(response, key)
         elif q.get("type") == "choice":
-            for opt, value in _probabilities(response, key).items():
-                _prob(value, f"answer {key!r} probability of {opt!r}")
+            _choice_distribution(response, key, list(q["criteria"]))
 
 
 class HttpTransport:
@@ -207,9 +225,15 @@ class CachedTransport:
         except FileNotFoundError:
             pass
         else:
-            with self._lock:
-                self.hits += 1
-            return json.loads(cached)
+            try:
+                response = json.loads(cached)
+                self.validate(body, response)
+            except (ValueError, JevError):
+                pass  # a legacy or corrupt entry must not bypass response validation
+            else:
+                with self._lock:
+                    self.hits += 1
+                return response
         with self._lock:
             self.misses += 1
         response = self.inner(body)
@@ -268,6 +292,8 @@ class JevJudge:
     def choice(self, query: str, candidates: Sequence[Node], question: str) -> dict[str, float]:
         # One request, never split: probabilities are only comparable within one choice.
         candidates = list(candidates)
+        if len(candidates) == 1:
+            return {candidates[0].id: 1.0}
         return self._run(candidates, lambda chunk: build_choice_request(query, chunk, question),
                          parse_choice, size=max(len(candidates), 1))
 

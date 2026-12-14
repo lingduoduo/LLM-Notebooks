@@ -186,3 +186,39 @@ This checks offline rendering at 1440px and 390px, page overflow, run navigation
 and keyboard expansion/collapse. Screenshots are saved next to the report under
 `browser-check/`. Playwright is needed only for this optional check; report
 creation and viewing remain dependency-free.
+
+## Binary screening and compact choice reranking
+
+Figure 3 of [DecisionRAG](https://arxiv.org/pdf/2610.35868) uses two distinct
+probability contracts:
+
+- Binary screening asks all relevance questions against shared state. Its
+  candidate probabilities are independent and are never normalized across
+  candidates: scores such as 0.96, 0.81 and 0.07 may sum to 1.84.
+- Choice reranking compares a shortlist in one unsplit request. Each passage
+  appears only once, in `state.candidates`; the option descriptions refer to
+  `Candidate N in state.candidates`, preserving the original node IDs as response
+  keys. This removes repeated passage text from the request.
+
+The adapter validates that choice scores are finite probabilities, contain no
+unknown option IDs, and sum to one within an absolute tolerance of 0.001. It
+preserves the scores as returned rather than renormalizing a malformed answer.
+Omitted zero-probability options remain supported when the returned mass still
+sums to one. Both fresh and cached responses are checked; invalid legacy cache
+entries are fetched again. This follows the [TypeSafe Choice response
+contract](https://docs.typesafe.ai/primitives/choice).
+
+Choice requests accept 2–255 unique options and are never split into separately
+normalized distributions. An empty `JevJudge.choice` returns `{}` without a call;
+a singleton returns its deterministic probability of 1 without a call.
+Navigation skips reranking when `NavigationConfig(m=0)` or `m=1`, retaining the
+binary ranking and leaving `p_mul` unset. Negative `m` is rejected.
+
+Offline payload measurement: a 20-passage fixture with IDs `f"p{i}"`, descriptions
+`f"Passage {i}: " + "evidence " * 120`, query `Which passage answers the question?`,
+and choice question `Which candidate is most relevant?` shrank from **44,175** to
+**22,976 UTF-8 JSON bytes (48.0%)**, using Python's default `json.dumps` formatting.
+This measures request size, not model tokens, latency, or retrieval accuracy.
+The changed choice request shape has a new cache key; binary request keys remain
+the same. Validate live retrieval quality before relying on the compact prompt
+for a new corpus.
