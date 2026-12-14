@@ -235,6 +235,39 @@ class KeywordTreeCliTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         return path, out
 
+    def test_build_cache_cli_reuses_completed_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "tree.json"
+            cache = Path(directory) / "cache"
+            argv = ["build-tree", "--fake", "--out", str(output), "--build-cache", str(cache)]
+            code, _, err = run(argv)
+            self.assertEqual(code, 0, err)
+            original = json.loads(output.read_text())["tree"]
+            code, out, err = run(argv)
+            self.assertEqual(code, 0, err)
+            data = json.loads(output.read_text())
+            self.assertEqual(data["tree"], original)
+            self.assertEqual(data["meta"]["build_cache"]["embedding_misses"], 0)
+            self.assertEqual(data["meta"]["build_cache"]["description_misses"], 0)
+            self.assertIn("build cache", out)
+
+    def test_tree_audit_needs_no_api_and_reports_generic_labels(self):
+        data = {"tree": {"id": "root", "description": "All keywords", "children": [
+            {"id": "group", "description": "各类文档", "children": [
+                {"id": "term", "keyword": "alpha"}]}]}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "tree.json"
+            path.write_text(json.dumps(data))
+            with mock.patch.object(cli, "make_judge_factory", side_effect=AssertionError("no API")):
+                code, out, err = run(["audit-tree", str(path)])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["issues"][0]["code"], "generic_description")
+            data["tree"]["children"][0]["id"] = "root"
+            path.write_text(json.dumps(data))
+            code, out, _ = run(["audit-tree", str(path)])
+            self.assertEqual(code, 1)
+            self.assertTrue(any(item["severity"] == "error" for item in json.loads(out)["issues"]))
+
     def test_build_tree_fake_writes_file(self):
         with tempfile.TemporaryDirectory() as d:
             path, out = self.build_fake(d)

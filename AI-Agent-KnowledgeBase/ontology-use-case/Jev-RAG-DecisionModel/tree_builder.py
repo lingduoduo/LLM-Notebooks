@@ -10,6 +10,8 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from jev import RETRY_DELAYS
+from tree_build_cache import TreeBuildCache, validate_vectors
+from tree_quality import audit_keyword_tree
 
 ROOT_ID = "__root__"
 ROOT_DESCRIPTION = "All keywords"
@@ -142,10 +144,39 @@ def _by_centrality(idx: list[int], vectors: list[list[float]]) -> list[int]:
     return sorted(idx, key=dist)  # stable: ties keep file order
 
 
-def _groups(idx: list[int], vectors, kmeans, k: int, seed: int) -> list[list[int]]:
+
+def _spread(ordered: list[int], limit: int) -> list[int]:
+    """Sample centroid-distance quantiles, including the center and farthest member."""
+    size = min(len(ordered), limit)
+    if size <= 1:
+        return ordered[:size]
+    selected = [ordered[round(i * (len(ordered) - 1) / (size - 1))] for i in range(size)]
+    return [selected[0], selected[-1], *selected[1:-1]]
+
+
+def describe_members(idx: list[int], keywords: list[str], vectors, describe: Callable,
+                     cache: TreeBuildCache | None = None) -> dict:
+    """Summary, representative terms and source for one cluster's members."""
+    ordered = _by_centrality(idx, vectors)
+    kws = [keywords[i] for i in _spread(ordered, MAX_DESCRIBED)]
+    examples = [keywords[i] for i in _spread(ordered, 8)]
+    try:
+        desc = cache.describe(kws, [keywords[i] for i in idx], describe) if cache else describe(kws)
+        if not isinstance(desc, str) or not desc.strip():
+            raise ValueError("empty description")
+        source = "llm"
+    except Exception:
+        desc, source = fallback_description(kws), "fallback"
+    return {"description": desc, "representative_keywords": examples,
+            "description_source": source}
+
+
+def cluster_groups(idx: list[int], vectors, kmeans, k: int, seed: int) -> list[list[int]]:
     """Cluster idx into <= k groups, numbered by first member's file position."""
     k = min(k, len(idx))
     labels = kmeans([vectors[i] for i in idx], k, seed)
+    if len(labels) != len(idx):
+        raise ValueError("kmeans must return one label per keyword")
     by_label: dict[int, list[int]] = {}
     for i, lab in zip(idx, labels):
         by_label.setdefault(lab, []).append(i)
@@ -156,9 +187,15 @@ def build_keyword_tree(rows: list[dict], embed: Callable, kmeans: Callable,
                        describe: Callable, *, clusters: int = 20,
                        leaf_size: int = 5, split_over: int = 8,
                        seed: int = 0,
-                       csv_sha256: str | None = None) -> dict:
+                       csv_sha256: str | None = None,
+                       cache: TreeBuildCache | None = None) -> dict:
+    if min(clusters, leaf_size, split_over) < 1:
+        raise ValueError("cluster and leaf budgets must be positive")
+    cache_before = dict(cache.stats) if cache else {}
     keywords = [r["keyword"] for r in rows]
-    vectors = embed(keywords) if keywords else []
+    vectors = []
+    if keywords:
+        vectors = cache.embed(keywords, embed) if cache else validate_vectors(embed(keywords), len(keywords))
     counts = {"keywords": len(rows), "clusters": 0, "subclusters": 0,
               "fallback_descriptions": 0}
 
@@ -167,37 +204,39 @@ def build_keyword_tree(rows: list[dict], embed: Callable, kmeans: Callable,
                 "concept_id": rows[i]["concept_id"]}
 
     def cluster_node(node_id: str, idx: list[int], split: bool) -> dict:
-        ordered = _by_centrality(idx, vectors)
-        kws = [keywords[i] for i in ordered][:MAX_DESCRIBED]
-        try:
-            desc, source = describe(kws), "llm"
-            if not isinstance(desc, str) or not desc.strip():
-                raise ValueError("empty description")
-        except Exception:
-            desc, source = fallback_description(kws), "fallback"
-            counts["fallback_descriptions"] += 1
+        label = describe_members(idx, keywords, vectors, describe, cache)
+        counts["fallback_descriptions"] += label["description_source"] == "fallback"
+        desc, examples, source = (label["description"], label["representative_keywords"],
+                                  label["description_source"])
         if split and len(idx) > split_over:
-            subs = _groups(idx, vectors, kmeans, math.ceil(len(idx) / leaf_size), seed)
+            subs = cluster_groups(idx, vectors, kmeans, math.ceil(len(idx) / leaf_size), seed)
             children = [cluster_node(f"{node_id}.{j}", g, False)
                         for j, g in enumerate(subs)]
             counts["subclusters"] += len(children)
         else:
             children = [leaf(i) for i in idx]
-        return {"id": node_id, "description": desc,
+        return {"id": node_id, "description": desc, "representative_keywords": examples,
                 "description_source": source, "children": children}
 
     top = []
     if rows:
-        groups = _groups(list(range(len(rows))), vectors, kmeans, clusters, seed)
+        groups = cluster_groups(list(range(len(rows))), vectors, kmeans, clusters, seed)
         counts["clusters"] = len(groups)
         top = [cluster_node(f"c{i}", g, True) for i, g in enumerate(groups)]
-    return {
+    result = {
         "meta": {"counts": counts, "clusters": clusters, "leaf_size": leaf_size,
                  "split_over": split_over, "seed": seed,
                  "keywords_sha256": csv_sha256},
         "tree": {"id": ROOT_ID, "description": ROOT_DESCRIPTION,
                  "description_source": "fallback", "children": top},
     }
+    result["meta"]["build_cache"] = {
+        "enabled": cache is not None,
+        **({key: count - cache_before[key] for key, count in cache.stats.items()} if cache else {}),
+    }
+    result["meta"]["representative_policy"] = "centroid-distance-quantiles-v1"
+    result["meta"]["quality"] = audit_keyword_tree(result)
+    return result
 
 
 def write_tree(tree: dict, path: Path) -> None:

@@ -56,6 +56,8 @@ def render_report(runs: list[dict], cases: list[dict]) -> str:
             for index, stage in enumerate(row.get("trace") or [], 1):
                 if "choice" in stage:
                     content = f'Choice shortlist: {labels(stage["choice"])}'
+                elif "reopened" in stage:
+                    content = f'Recovery re-opened pruned branches: {labels(stage["reopened"])}'
                 else:
                     content = (f'Judged: {labels(stage.get("judged", []))}<br>'
                                f'Expanded: {labels(stage.get("kept", []))}<br>'

@@ -50,6 +50,15 @@ class KeywordCorpusTest(unittest.TestCase):
         self.assertEqual(dict(nodes["kw000"].payload), {"keyword": "a", "concept_id": "c1"})
         self.assertIn("keywords_sha256", self.meta)
 
+    def test_internal_node_context_includes_grounded_examples(self):
+        data = json.loads(json.dumps(TREE))
+        data["tree"]["children"][0]["representative_keywords"] = ["alpha", "边缘主题"]
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+        _, root = load_keyword_tree(self.path)
+        self.assertIn("Alpha things", root.children[0].description)
+        self.assertIn("边缘主题", root.children[0].description)
+        self.assertEqual(root.children[0].payload["description_source"], "llm")
+
     def test_missing_file_raises(self):
         with self.assertRaises(FileNotFoundError):
             load_keyword_tree(Path(self.tmp.name) / "nope.json")

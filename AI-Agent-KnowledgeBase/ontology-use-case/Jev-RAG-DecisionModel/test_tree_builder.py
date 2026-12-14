@@ -133,6 +133,32 @@ class TreeBuilderTest(unittest.TestCase):
                            clusters=1)
         self.assertEqual(sizes[0], 60)
 
+    def test_representatives_include_outlier_not_just_cluster_center(self):
+        current = [{"keyword": f"term{i}", "concept_id": "x"} for i in range(70)]
+        seen = []
+        vectors = [[0.0] for _ in current]
+        vectors[-1] = [1000.0]
+        tree = build_keyword_tree(current, lambda _: vectors,
+                                  lambda v, k, seed: [0] * len(v),
+                                  lambda terms: seen.append(terms) or "Various documents",
+                                  clusters=1)["tree"]
+        self.assertIn("term69", seen[0])
+        self.assertIn("term69", tree["children"][0]["representative_keywords"])
+        self.assertLessEqual(len(seen[0]), 60)
+
+    def test_bad_clustering_cannot_silently_drop_keywords(self):
+        with self.assertRaisesRegex(ValueError, "label"):
+            build_keyword_tree(rows(5), fake_embed, lambda v, k, s: [0], fake_describe)
+
+    def test_description_audit_identifies_weak_and_wide_branches(self):
+        tree = build_keyword_tree(rows(12), fake_embed, lambda v, k, seed: [0] * len(v),
+                                  lambda _: "Various documents", clusters=1)
+        issues = tree["meta"]["quality"]["issues"]
+        self.assertTrue(any(issue["code"] == "generic_description" for issue in issues))
+        self.assertTrue(any(issue["code"] == "wide_branch" for issue in issues))
+        self.assertEqual(tree["meta"]["quality"]["leaf_count"], 12)
+        self.assertTrue(all(issue["node_id"] != "__root__" for issue in issues))
+
     def test_write_read_roundtrip(self):
         out = build(rows(12), clusters=4)
         with tempfile.TemporaryDirectory() as d:

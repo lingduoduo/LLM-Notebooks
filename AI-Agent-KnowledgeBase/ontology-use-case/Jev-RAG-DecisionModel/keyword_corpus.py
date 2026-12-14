@@ -20,7 +20,13 @@ def _to_node(d: dict) -> Node:
     if children is None and "keyword" in d:
         return Node(d["id"], d["keyword"],
                     payload={"keyword": d["keyword"], "concept_id": d.get("concept_id", "")})
-    return Node(d["id"], d["description"], tuple(_to_node(c) for c in children or ()))
+    examples = d.get("representative_keywords") or []
+    description = d["description"]
+    if examples:
+        description += "\nRepresentative terms: " + ", ".join(examples)
+    return Node(d["id"], description, tuple(_to_node(c) for c in children or ()),
+                {"description_source": d.get("description_source", "unknown"),
+                 "representative_keywords": tuple(examples)})
 
 
 def load_keyword_tree(path: Path = KEYWORD_TREE_PATH) -> tuple[dict, Node]:

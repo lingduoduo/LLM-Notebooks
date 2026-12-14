@@ -325,3 +325,152 @@ including empty and missing prediction rows as zero-valued misses. This avoids
 hiding queries lost to pruning or thresholds. Regenerated ranking metrics can
 therefore be lower than archived reports in `RESULTS.md`; those historical
 numbers have not been recomputed.
+
+## Reuse tree-build work and inspect routing descriptions
+
+For evolving keyword corpora, enable the optional content-addressed build cache:
+
+```
+python3 main.py build-tree --build-cache .cache/tree-build
+python3 main.py audit-tree trees/keyword_tree.json
+```
+
+`--build-cache PATH` reuses embeddings by exact keyword text and embedding-model
+identifier, and summaries by describer model, prompt, ordered examples and the
+**complete cluster membership**. A changed member outside the 60-item prompt
+sample still invalidates the summary. Adding text computes only its missing
+embedding; deleted rows disappear from the newly built tree. Changes to concept
+mappings are read from current rows, never recovered from the embedding cache.
+Repeated text in one embedding batch is computed once. Cache writes are atomic;
+malformed entries are recomputed, inconsistent vector dimensions are rejected,
+and failed/empty descriptions and invalid vector batches are not stored. Fallback descriptions are retried on the next
+build rather than cached as successful model output.
+
+`meta.build_cache` and CLI output report hits/misses for each build, even when a
+Python caller reuses the cache object. Embedding counters count unique texts;
+description counters count cluster requests. Caching is opt-in, so existing
+build commands retain their refresh behavior. Models/preprocessing are part of
+the cache identity: use pinned model identifiers, a fresh cache directory, or a
+cache-version bump when changing backend behavior. Old artifacts remain on disk
+until the cache directory is cleared.
+
+Clustering still runs on the current vectors each time. This is reuse of expensive
+build artifacts, **not incremental topology maintenance**: if clustering changes
+many memberships, many summaries must be regenerated. Leaf IDs remain based on
+current CSV row order and are not durable document identities. The cache does
+not add a similarity-search step at query time. Corpora with existing document,
+section or topic structure can continue to supply that structure directly as
+`Node` trees.
+
+To improve the information presented at a routing node, new builds sample
+centroid-distance quantiles rather than taking only the nearest 60 members.
+Both the center and farthest member are included; up to eight representative
+keywords are stored separately and appended to the summary when loading the
+navigation tree. This gives the decision model concrete member evidence even
+when a summary is broad. Sampling centroid distance is a heuristic: it does not
+guarantee semantic diversity, multilingual coverage or a faithful summary, and
+it increases routing-context size. Existing tree files without representatives
+continue to load with their original descriptions. Concept IDs are never used
+to embed, summarize, select examples, or route.
+
+`meta.quality` records depth, fan-out and mechanically detected issues. The
+`audit-tree` command recomputes these diagnostics for old or edited trees without
+calling a model. It flags blank/generic/fallback descriptions, unusually wide or
+empty branches and invalid/duplicate IDs. Structural errors produce exit code 1;
+quality warnings produce exit code 0. A report with no issues is **not a semantic
+quality certification** (`semantic_quality_evaluated` is false). Use held-out
+retrieval cases and human review to assess whether labels support good routing.
+The builder also rejects missing clustering labels and non-finite, missing or
+inconsistently shaped embedding vectors instead of silently dropping content.
+
+Offline smoke check, without any API key:
+
+```
+python3 main.py build-tree --fake --build-cache .cache/tree-build-fake --out out/tree.fake.json
+python3 main.py build-tree --fake --build-cache .cache/tree-build-fake --out out/tree.fake.json
+python3 main.py audit-tree out/tree.fake.json
+```
+
+On the current 415-keyword fixture, an unchanged second fake build reused all
+415 embeddings and 115 cluster descriptions, with zero embedding/description
+misses. These are reuse counts, not a measured live cost, latency or accuracy gain.
+Fake and real backends have separate model namespaces even when sharing a cache
+directory. The committed production tree is not replaced by this smoke check.
+
+## Incremental tree maintenance
+
+`build-tree` re-clusters the whole corpus, so even one new keyword can move many
+memberships and invalidate their summaries. `update-tree` instead applies the
+`keywords.csv` diff to the existing tree:
+
+```
+python3 main.py update-tree --build-cache .cache/tree-build      # in place
+python3 main.py update-tree --fake --tree out/keyword_tree.fake.json
+```
+
+- **Durable identity.** Leaves are matched by keyword text and keep their ids.
+  New leaves get fresh ids after the highest existing one, and deleted ids are
+  never reused. Concept mappings are refreshed from the current rows.
+- **Routing, not re-clustering.** Each new keyword goes to the nearest top-level
+  centroid, then to the nearest sub-cluster. Centroids are computed from the
+  surviving members before any insertion, so the result does not depend on row
+  order. This is an offline build step; query time still uses no similarity search.
+- **Novelty.** A keyword whose distance to its nearest centroid exceeds the
+  `--novelty-quantile` (default 0.99) of all existing members' distances to their
+  own centroid is novel. If there are at least `leaf_size` novel keywords, they
+  form new top-level clusters (`c<next>`). Fewer are attached to the nearest
+  cluster and counted as `forced_outliers`. The threshold is global because
+  per-cluster radii are too noisy in e5 space.
+- **Local re-split.** A cluster is re-split only when it grows past both
+  `split_over` and its previous size, since k-means may leave oversized groups
+  at build time. Empty clusters are removed.
+- **Re-describe only what changed.** Summaries and representative terms are
+  regenerated only for clusters whose membership changed, plus earlier
+  `fallback` descriptions, which are retried. With `--build-cache`, unchanged
+  keywords are not embedded again.
+- **When to rebuild.** `meta.maintenance` records each update's diff and the
+  accumulated churn, `(added + removed) / leaf count at the last full build`.
+  At `--rebuild-churn` (default 0.3), or when top-level fan-out exceeds twice
+  the configured cluster count, the command prints `full rebuild recommended`.
+  Incremental routing never moves existing members between clusters, so cluster
+  quality drifts as the corpus does; a periodic `build-tree` resets it. An
+  update with a different embedding model is refused.
+
+On the real 415-keyword tree, deleting 10 keywords and adding 4 in-domain terms
+plus 5 finance terms gave this result. The 4 in-domain terms went to the expected
+clusters, for example `latex catsuit` joined the latex cluster. The 5 finance
+terms formed a new top-level cluster instead of joining adult-content clusters.
+One cluster was re-split, and 21 changed clusters were re-described rather than
+all 109. The separation was narrow: in-domain additions were at most 0.484 from a
+centroid, finance terms at least 0.501, and the threshold was about 0.498. Treat
+`--novelty-quantile` as a corpus-specific setting and check new clusters with
+`audit-tree`.
+
+## Recovering from irreversible pruning
+
+In the paper's traversal, a branch pruned by a vague or misleading description
+is never revisited. The opt-in `recover` setting adds one bounded second chance:
+
+```
+python3 main.py demo --level-k 1 --recover 1 --recover-below 0.5
+python3 main.py eval --mode navigate --recover 2
+```
+
+```python
+config = retrieval_config(k=4, r=10, m=5, recover=2, recover_below=0.5)
+```
+
+After the normal descent, if the best returnable score is below `recover_below`,
+or nothing was returned, the `recover` highest-scoring pruned branches from any
+level are re-opened and descended once. Their P(Yes) scores are already known, so
+no request re-scores them. Branches pruned at the same level share one request,
+and each continues with its own level's budget. The trace records a `recovery`
+stage (best score, threshold, re-opened ids), and stages run during recovery
+are marked `"recovery": true`.
+
+Cost is zero when the first pass is confident and at most a few extra binary
+requests otherwise. It recovers only when the decision model's own leaf scores
+show the first pass failed. A branch whose kept sibling yielded a plausible but
+wrong passage above the threshold stays pruned. `recover=0`, the default,
+preserves the strict never-expand-pruned behaviour, and the accuracy effect has
+not yet been measured on the labeled cases.
