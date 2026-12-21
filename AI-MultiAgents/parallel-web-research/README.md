@@ -30,7 +30,7 @@ Implemented requirements:
 ## Run
 
 ```bash
-cd AI-Agent-MultiAgents/parallel-web-research
+cd AI-MultiAgents/parallel-web-research
 python -m venv .venv
 
 # macOS/Linux:
