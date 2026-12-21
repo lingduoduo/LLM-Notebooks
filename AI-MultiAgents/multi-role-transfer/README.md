@@ -93,7 +93,7 @@ Code structure:
 ## How to Run
 
 ```bash
-cd AI-Agent-MultiAgents/multi-role-transfer
+cd AI-MultiAgents/multi-role-transfer
 python -m venv .venv
 
 # macOS/Linux:
@@ -263,7 +263,7 @@ uv sync --locked --python 3.12 --extra ch10 --extra dev
 source .venv/bin/activate
 # Windows PowerShell: .\.venv\Scripts\Activate.ps1
 
-cd AI-Agent-MultiAgents/multi-role-transfer
+cd AI-MultiAgents/multi-role-transfer
 python -m pytest tests
 python -m pytest tests/test_skill_comparison.py
 python demo.py --list-roles
