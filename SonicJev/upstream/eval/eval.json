@@ -1,0 +1,101 @@
+{
+  "note": "English translation of eval/eval.json from orca-zhang/SonicJev @ f96ba45 (original: Chinese prompts).",
+  "version": "zh-routing-smoke-v1",
+  "cases": [
+    {
+      "id": "quote-fixed",
+      "prompt": "Compare the two quotes by part number.",
+      "expected": "workflow:compare-quotes",
+      "attachments": [
+        {
+          "name": "supplier_a.txt",
+          "text": "NJM1 unit price 3 yuan"
+        },
+        {
+          "name": "supplier_b.txt",
+          "text": "NJM1 unit price 4 yuan"
+        }
+      ]
+    },
+    {
+      "id": "quote-missing-fixed",
+      "prompt": "Compare the two quotes by part number.",
+      "expected": "needs_attachments"
+    },
+    {
+      "id": "quote-colloquial",
+      "prompt": "Put the same models together and see who delivers faster and has the lower unit price.",
+      "expected": "workflow:compare-quotes",
+      "attachments": [
+        {
+          "name": "supplier_a.txt",
+          "text": "NJM1 3 yuan 7 days"
+        },
+        {
+          "name": "supplier_b.txt",
+          "text": "NJM1 4 yuan 4 days"
+        }
+      ]
+    },
+    {
+      "id": "table-follow-up",
+      "previous": "Summarize this batch of shipping records by quantity.",
+      "prompt": "Right, split it by province and give a total at the end.",
+      "expected": "workflow:table-analysis",
+      "attachments": [
+        {
+          "name": "shipments.csv",
+          "text": "province,quantity\nGuangdong,14\nZhejiang,25"
+        }
+      ]
+    },
+    {
+      "id": "missing-subject",
+      "prompt": "Handle those two the way I just said.",
+      "expected": "clarify"
+    },
+    {
+      "id": "library-source",
+      "prompt": "Find the acceptance deadline in the past contracts already added to the library, and give me the original text.",
+      "expected": "workflow:local-search"
+    },
+    {
+      "id": "cross-check",
+      "prompt": "Compare the website announcement with the attached report and list the conflicting claims with their sources.",
+      "expected": "workflow:multi-source-research",
+      "attachments": [
+        {
+          "name": "report.txt",
+          "text": "Shipment expected in Q3."
+        }
+      ]
+    },
+    {
+      "id": "current-document",
+      "prompt": "Read the adjustment plan I uploaded and list the approval requirements, citing the source for each one.",
+      "expected": "workflow:research",
+      "attachments": [
+        {
+          "name": "adjustment_plan.txt",
+          "text": "Material changes require joint sign-off by the quality manager and the project manager."
+        }
+      ]
+    },
+    {
+      "id": "draft-follow-up",
+      "previous": "Launch is set for Friday afternoon, QA finishes regression before end of day Thursday, and sales and support are notified by email.",
+      "prompt": "Turn this into a notice we can send out.",
+      "expected": "workflow:draft"
+    },
+    {
+      "id": "general-question",
+      "prompt": "When should I use SUMIF versus SUMIFS in Excel?",
+      "expected": "generic"
+    },
+    {
+      "id": "greeting",
+      "prompt": "Thanks, that was a big help.",
+      "expected": "generic"
+    }
+  ]
+}
